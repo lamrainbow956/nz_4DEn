@@ -319,6 +319,23 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
         # 10. Save cycle output
         save_cycle_output(result, cycle_idx, output_dir, config)
 
+        # 10a. Chi-squared optimization (if enabled)
+        if config.get('optchi2', False) and cycle_idx % config.get('chi2_update_interval', 6) == 0:
+            from fourdenvar.diagnostics.chi_squared import calculate_reduced_chi_squared, adjust_obs_error_scale
+
+            # Calculate chi-squared diagnostic
+            if result.y_obs is not None and result.y_posterior is not None:
+                chi2 = calculate_reduced_chi_squared(result.y_obs, result.y_posterior, R_cycle)
+                print(f"      Cycle {cycle_idx}: Reduced chi-squared = {chi2:.3f} (target: {config.get('chi2_target', 1.0):.1f})")
+
+                # Adjust observation error scale if significantly different from target
+                chi2_target = config.get('chi2_target', 1.0)
+                if chi2 > 1.5 or chi2 < 0.5:  # Only adjust if significantly different
+                    current_scale = config.get('obs_error_scale', 0.1)
+                    new_scale = adjust_obs_error_scale(chi2, current_scale, target=chi2_target)
+                    config['obs_error_scale'] = new_scale
+                    print(f"      Adjusted obs_error_scale: {current_scale:.3f} -> {new_scale:.3f}")
+
         # 11. Store result
         all_cycle_results.append(result)
 

@@ -1,0 +1,131 @@
+# 4DEnVar Configuration - Grid3 All Regions (67 regions)
+# Full grid3 coverage without station center filtering
+#
+# Grid configuration:
+#   - grid_file: grid3_new_regions_smooth.nc (171x198 lat/lon, 67 regions)
+#   - jacobian_file: jacobian_2023_08.nc (824 grids, will be aggregated to 67 regions at runtime)
+#   - prior_flux: Biome_CenW format (81x128 lat/lon)
+#   - prior_flux_grid_file: grid3_new_regions_smooth.nc
+#   - n_regions: 67
+#   - use_regional_aggregation: true
+#   - Runtime aggregation: Jacobian 824 grids -> 67 regions
+
+workflow_dir: 'E:/CARBON-NZ/'
+input_dir: 'E:/CARBON-NZ/input_dir/'
+output_dir: 'E:/CARBON-NZ/results/'
+prior_flux: 'E:/CARBON-NZ/input_dir/priors/priors/land/Biome_CenW/prior_perturb.nc'
+true_flux_path: 'E:/CARBON-NZ/input_dir/priors/priors/land/Biome_CenW/prior_perturb.nc'
+backward_periods: 24  # STILT footprint backward time window in hours (default: 6)
+
+name: cara_fourdenvar_grid3_all_regions_2023_08_2023_08
+
+use_fourdenvar: true
+assimilation_method: fourdenvar
+
+hybrid_alpha: 0.5
+localization_cutoff: 100.0
+temporal_corr_len: 6.0
+max_iterations: 50
+optimization_tol: 1.0e-6
+optimizer_method: trust-constr
+lbfgs_m: 20
+
+n_members: 20
+ensemble_seed: 42
+
+obs_agg: '3h'
+temp_agg: 'day'
+sub_daily_agg: '3h'
+
+biopriorType: 'Biome_CenW'
+biosynthType: 'Biome_CenW'
+
+spatial_corr_len: 50
+temporal_corr_len: 6
+sub_daily_corr_len: null
+decay_func: 'exponential'
+scale_by_eco_similarity: false
+
+flux_scale: 0.5
+
+# B Matrix
+B_scale_static: 3.0e-10
+B_scale_flow: 1.5e-10
+
+use_full_grid: false
+use_station_center: false  # Use ALL 67 regions
+station_center_lat: 30.66
+station_center_lon: 119.63
+center_region_scale: 1.0  # Use full regions
+
+use_regional_aggregation: true
+n_regions: 67  # Number of regions in jacobian_grid3_2023_08.nc
+flux_aggregation_method: 'mean'
+jacobian_aggregation_method: 'sum'
+
+# Grid file - using jacobian_grid3_2023_08.nc (67 grids)
+grid_file: 'grid3_new_regions_smooth.nc'
+jacobian_file: 'jacobian_grid3_2023_08.nc'  # 67 grids matching grid3 regions
+
+# Prior flux grid mapping - prior flux will be regridded from lat/lon to 67 regions at runtime
+# prior_flux (Biome_CenW) uses 81x128 lat/lon grid, will be mapped to grid3 67 regions
+prior_flux_grid_file: 'grid3_new_regions_smooth.nc'  # Grid for flux reshaping/regridding
+
+stations: ['YC', 'HXW']
+obs_hours: [0, 3, 6, 9, 12, 15, 18, 21]
+filter_method: 'or'
+ws_filter: 5
+
+backgroundType: 'synth'
+fossilType: 'edgar'
+
+sd_bkgd: 0.5
+sd_ff: 0.5
+sd_wind: 0.3
+sd_pbl: 0.3
+obs_error_scale: 0.1
+qc_enabled: false
+qc_threshold: 3.0
+
+use_bias_correction: true
+bias_scalar_enabled: true
+bias_temporal_enabled: true
+bias_scalar_prior: 0.0
+bias_scalar_unc: 0.50
+
+use_two_stage_optimization: false
+
+use_cycling: true
+window_length: 6  # Must match N_FLUX_OFFSETS in jacobian (6-hour backtracking)
+cycle_interval: 6
+overlap_blend: true
+overlap_blend_alpha: 0.7
+
+generate_plots: true
+plot_diagnostics: true
+plot_flux_comparison: true
+plot_obs_fit: true
+record_run_history: true
+history_file: 'run_history.json'
+log_level: 'INFO'
+log_to_file: true
+
+save_iterations: false
+checkpoint_interval: 10
+
+use_parallel: false
+n_workers: 4
+use_sparse_jacobian: false
+jacobian_threshold: 0.01
+
+output_posterior: true
+output_analysis_increment: true
+output_uncertainty_reduction: true
+output_diagnostics: true
+netcdf_complevel: 9
+netcdf_shuffle: true
+
+# Chi-squared optimization
+optchi2: false  # Enable adaptive observation error scaling
+chi2_target: 1.0  # Target reduced chi-squared value
+chi2_update_interval: 6  # Update error scale every N cycles
