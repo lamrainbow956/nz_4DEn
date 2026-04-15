@@ -1,0 +1,33 @@
+# 4DEnVar Parameter Sensitivity Experiment Configuration
+
+base_config: 'config_fourdenvar_grid3_all_regions_2023_08.yml'
+
+experiments:
+  # B matrix scale experiment
+  - name: 'B_scale_test'
+    description: 'Test B matrix scale parameters'
+    params:
+      B_scale_static: [1.0e-10, 3.0e-10, 5.0e-10]
+      B_scale_flow: [0.5e-10, 1.5e-10, 2.5e-10]
+
+  # Spatial correlation length experiment
+  - name: 'spatial_corr_test'
+    description: 'Test spatial correlation length'
+    params:
+      spatial_corr_len: [30, 50, 100]  # km
+
+  # Temporal correlation length experiment
+  - name: 'temporal_corr_test'
+    description: 'Test temporal correlation length'
+    params:
+      temporal_corr_len: [3, 6, 12]  # hours
+
+  # Ensemble size experiment
+  - name: 'ensemble_size_test'
+    description: 'Test ensemble member count'
+    params:
+      n_members: [20, 40, 50]
+
+output_dir: 'results/experiments/'
+parallel: false
+n_workers: 4
