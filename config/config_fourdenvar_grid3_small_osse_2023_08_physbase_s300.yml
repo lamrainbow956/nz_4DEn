@@ -1,0 +1,78 @@
+workflow_dir: 'E:/CARBON-NZ/'
+input_dir: 'E:/CARBON-NZ/input_dir/'
+output_dir: 'E:/CARBON-NZ/results/'
+prior_flux: 'E:/CARBON-NZ/input_dir/priors/priors/land/Biome_CenW/prior_perturb.nc'
+true_flux_path: 'E:/CARBON-NZ/input_dir/priors/priors/land/Biome_CenW/prior_perturb.nc'
+backward_periods: 24
+
+name: cara_fourdenvar_grid3_small_osse_2023_08_physbase_s300
+
+use_fourdenvar: true
+assimilation_method: fourdenvar
+
+hybrid_alpha: 0.5
+localization_cutoff: 100.0
+temporal_corr_len: 6.0
+max_iterations: 30
+optimization_tol: 1.0e-6
+optimizer_method: trust-constr
+lbfgs_m: 20
+
+n_members: 20
+ensemble_seed: 42
+
+obs_agg: '3h'
+temp_agg: 'day'
+sub_daily_agg: '3h'
+
+biopriorType: 'Biome_CenW'
+biosynthType: 'Biome_CenW'
+
+spatial_corr_len: 50
+sub_daily_corr_len: null
+decay_func: 'exponential'
+scale_by_eco_similarity: false
+
+flux_scale: 0.5
+
+B_scale_static: 3.0e-08
+B_scale_flow: 1.5e-08
+B_spatial_corr: true
+B_spatial_corr_len: 300.0
+B_temporal_corr_len: 6.0
+
+use_full_grid: false
+use_station_center: false
+station_center_lat: 30.66
+station_center_lon: 119.63
+center_region_scale: 1.0
+
+use_regional_aggregation: true
+n_regions: 67
+flux_aggregation_method: 'mean'
+jacobian_aggregation_method: 'sum'
+
+grid_file: 'grid3_new_regions_smooth.nc'
+jacobian_file: 'jacobian_grid3_2023_08.nc'
+prior_flux_grid_file: 'grid3_new_regions_smooth.nc'
+region_map_file: 'input_dir/grid/region_map_grid3_smooth.json'
+
+stations: ['YC', 'HXW']
+obs_hours: [0, 3, 6, 9, 12, 15, 18, 21]
+filter_method: 'or'
+ws_filter: 5
+
+backgroundType: 'synth'
+fossilType: 'edgar'
+
+sd_bkgd: 0.5
+sd_ff: 0.5
+sd_wind: 0.3
+sd_pbl: 0.3
+obs_error_scale: 0.1
+qc_enabled: false
+qc_threshold: 3.0
+
+use_cycling: true
+window_length: 8
+cycle_interval: 6
