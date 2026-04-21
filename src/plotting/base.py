@@ -96,12 +96,32 @@ def ensure_plot_dir(config, subdir=''):
         绘图输出目录路径
     """
     base_dir = os.path.join(config['output_dir'], config['name'], 'plots')
-    if subdir:
-        plot_dir = os.path.join(base_dir, subdir)
-    else:
-        plot_dir = base_dir
-    os.makedirs(plot_dir, exist_ok=True)
-    return plot_dir
+    if not subdir:
+        os.makedirs(base_dir, exist_ok=True)
+        return base_dir
+
+    full_path = os.path.join(base_dir, subdir)
+    _, extension = os.path.splitext(full_path)
+    if extension:
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        return full_path
+
+    os.makedirs(full_path, exist_ok=True)
+    return full_path
+
+
+def run_output_path(config, filename):
+    """
+    Return the absolute path to a run-scoped output artifact.
+    """
+    return os.path.join(config['output_dir'], config['name'], filename)
+
+
+def have_run_outputs(config, filenames):
+    """
+    Check whether all run-scoped output artifacts exist.
+    """
+    return all(os.path.exists(run_output_path(config, filename)) for filename in filenames)
 
 
 def get_land_mask(grid):
