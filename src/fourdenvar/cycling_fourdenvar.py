@@ -12,9 +12,11 @@ The cycling approach:
 import numpy as np
 import xarray as xr
 import os
+import json
 import pandas as pd
 from pandas.tseries.offsets import MonthEnd
 from typing import List, Dict, Tuple, Optional
+from sklearn.metrics.pairwise import haversine_distances
 
 from .engine import FourDEnVarEngine, FourDEnVarResult
 from .core.state_vector import StateVector
@@ -29,7 +31,13 @@ from utils.regional_aggregation import (
     expand_regions_to_grid,
     distribute_regions_to_grid_by_prior,
 )
-from construct_jacobian import construct_jacobian, validate_jacobian_dimensions, generate_jacobian_if_needed
+from construct_jacobian import (
+    construct_jacobian,
+    generate_jacobian_if_needed,
+    resolve_jacobian_path,
+    validate_jacobian_dimensions,
+    validate_jacobian_semantics,
+)
 
 
 def compute_n_cycles(config, n_time_steps):
@@ -96,29 +104,52 @@ def get_n_time_steps(config):
     Returns:
         n_time_steps: Number of time steps in the Jacobian (total for the month)
     """
-    input_dir = config.get('input_dir', 'input_dir')
+    jac_path = resolve_jacobian_path(config)
+    if not os.path.exists(jac_path):
+        raise FileNotFoundError(f"Jacobian file not found: {jac_path}")
 
-    # Try to get n_time from Jacobian file
-    jacobian_file = config.get('jacobian_file', 'jacobian_2023_08.nc')
-    jac_path = os.path.join(input_dir, 'jacobian', jacobian_file)
-
-    if os.path.exists(jac_path):
-        jac = xr.open_dataset(jac_path)
-        # obs_time is the total time steps for the month
-        # time is just the window length for a single cycle
+    jac = xr.open_dataset(jac_path)
+    try:
         if 'obs_time' in jac.sizes:
-            return jac.sizes['obs_time']
-        # Fallback to time dimension
+            return int(jac.sizes['obs_time'])
         if 'time' in jac.sizes:
-            return jac.sizes['time']
+            return int(jac.sizes['time'])
+    finally:
+        jac.close()
 
-    # Fallback to prior_flux
-    prior_path = os.path.join(config['workflow_dir'], config.get('prior_flux', ''))
-    if os.path.exists(prior_path):
-        prior = xr.open_dataset(prior_path)
-        return len(prior['time'])
+    raise ValueError(f"Jacobian file missing obs_time/time dimensions: {jac_path}")
 
-    return 248  # Default for 3-hourly August (31 days * 8 timesteps/day)
+
+def sync_window_length_with_jacobian(config):
+    """
+    Ensure the cycling state window matches the Jacobian time dimension.
+
+    If the Jacobian lag dimension disagrees with config['window_length'], prefer the
+    Jacobian. The Jacobian defines the actual state dimension seen by the observation
+    operator, so truncating it back to a stale window_length silently drops response lags.
+    """
+    jac_path = resolve_jacobian_path(config)
+
+    if not os.path.exists(jac_path):
+        return config
+
+    jac = xr.open_dataset(jac_path)
+    try:
+        jac_window_length = jac.sizes.get('time')
+    finally:
+        jac.close()
+
+    if jac_window_length is None:
+        return config
+
+    configured_window_length = config.get('window_length')
+    if configured_window_length != jac_window_length:
+        print(
+            f"  Overriding window_length from {configured_window_length} "
+            f"to Jacobian time dimension {jac_window_length}"
+        )
+        config['window_length'] = jac_window_length
+    return config
 
 
 def get_n_grid_from_jacobian(config):
@@ -132,9 +163,7 @@ def get_n_grid_from_jacobian(config):
     Returns:
         n_grid: Number of grid cells/regions (state dimension)
     """
-    input_dir = config.get('input_dir', 'input_dir')
-    jacobian_file = config.get('jacobian_file', 'jacobian_2023_08.nc')
-    jac_path = os.path.join(input_dir, 'jacobian', jacobian_file)
+    jac_path = resolve_jacobian_path(config)
 
     if not os.path.exists(jac_path):
         raise FileNotFoundError(f"Jacobian file not found: {jac_path}")
@@ -165,6 +194,59 @@ def get_n_grid_from_jacobian(config):
     return n_grid_jac
 
 
+def get_native_jacobian_grid_count(config: Dict) -> int:
+    """
+    Return the native Jacobian grid count before any runtime regional aggregation.
+
+    For grid3 cycling this is the column count stored in the Jacobian file, e.g. 67.
+    The state dimension may be smaller when a custom region_map merges those native
+    columns at runtime.
+    """
+    jac_path = resolve_jacobian_path(config)
+
+    if not os.path.exists(jac_path):
+        raise FileNotFoundError(f"Jacobian file not found: {jac_path}")
+
+    jac = xr.open_dataset(jac_path)
+    try:
+        if 'grid' not in jac.sizes:
+            raise ValueError(f"Jacobian file does not have 'grid' dimension: {jac_path}")
+        return int(jac.sizes['grid'])
+    finally:
+        jac.close()
+
+
+def load_native_region_ids_from_region_map_file(config: Dict) -> List[int]:
+    """
+    Load native region IDs from a custom `native_region` map when available.
+    """
+    region_map_file = config.get('region_map_file')
+    if not region_map_file:
+        return []
+
+    if not os.path.isabs(region_map_file):
+        candidate = os.path.join(config.get('workflow_dir', ''), region_map_file)
+        if os.path.exists(candidate):
+            region_map_file = candidate
+        else:
+            region_map_file = os.path.join(config.get('input_dir', ''), region_map_file)
+
+    if not os.path.exists(region_map_file):
+        return []
+
+    with open(region_map_file, 'r', encoding='utf-8') as f:
+        region_data = json.load(f)
+
+    if str(region_data.get('index_space', '')).strip().lower() != 'native_region':
+        return []
+
+    if 'native_regions' in region_data:
+        return [int(r) for r in region_data['native_regions']]
+
+    region_map = region_data.get('region_map', {})
+    return sorted({int(region_id) for members in region_map.values() for region_id in members})
+
+
 def get_jacobian_start_date(config):
     """
     Get the start date from the Jacobian file's obs_time coordinate.
@@ -175,9 +257,10 @@ def get_jacobian_start_date(config):
     Returns:
         start_date: np.datetime64 of the first observation time
     """
-    input_dir = config.get('input_dir', 'input_dir')
-    jacobian_file = config.get('jacobian_file', 'jacobian_2023_08.nc')
-    jac_path = os.path.join(input_dir, 'jacobian', jacobian_file)
+    if 'jacobian_start_date' in config and config['jacobian_start_date'] is not None:
+        return np.datetime64(config['jacobian_start_date'])
+
+    jac_path = resolve_jacobian_path(config)
 
     if not os.path.exists(jac_path):
         raise FileNotFoundError(f"Jacobian file not found: {jac_path}")
@@ -186,11 +269,93 @@ def get_jacobian_start_date(config):
 
     if 'obs_time' in jac.coords:
         return jac['obs_time'].values[0]
-    elif 'time' in jac.coords:
+    if 'time' in jac.coords:
         return jac['time'].values[0]
-    else:
-        # Default to August 1, 2023
-        return np.datetime64('2023-08-01T00:00:00')
+    raise ValueError(f"Jacobian missing obs_time/time coordinates: {jac_path}")
+
+
+def get_cycle_window_length(config: Dict) -> int:
+    """
+    Get the number of lag bins seen by each individual observation.
+
+    Prefer the synchronized Jacobian `window_length` when available. Otherwise derive it
+    from the configured backward window and aggregation interval.
+    """
+    window_length = config.get('window_length')
+    if window_length is not None:
+        return int(window_length)
+
+    timestep_hours = get_cycle_timestep_hours(config)
+    backward_periods = int(config.get('backward_periods', timestep_hours))
+    return max(1, int(np.ceil(backward_periods / timestep_hours)))
+
+
+def get_cycle_state_times(cycle_hours: List[int], config: Dict) -> np.ndarray:
+    """
+    Return the absolute state timestamps represented by a cycling window.
+
+    The cycling state spans the union of all rolling backward windows touched by the
+    cycle's observations.
+    """
+    if len(cycle_hours) == 0:
+        return np.array([], dtype='datetime64[ns]')
+
+    jacobian_start_date = get_jacobian_start_date(config)
+    timestep_hours = get_cycle_timestep_hours(config)
+    lag_bins = get_cycle_window_length(config)
+    backward_periods = int(config.get('backward_periods', lag_bins * timestep_hours))
+
+    first_obs_time = jacobian_start_date + np.timedelta64((cycle_hours[0] - 1) * timestep_hours, 'h')
+    state_start_time = first_obs_time - np.timedelta64(backward_periods, 'h')
+    n_state_bins = lag_bins + len(cycle_hours) - 1
+
+    return np.array(
+        [
+            state_start_time + np.timedelta64(idx * timestep_hours, 'h')
+            for idx in range(n_state_bins)
+        ],
+        dtype='datetime64[ns]',
+    )
+
+
+def get_obs_time_for_cycle_hour(cycle_hour: int, config: Dict) -> np.datetime64:
+    """
+    Convert a 1-based cycle hour index into the corresponding observation timestamp.
+    """
+    jacobian_start_date = get_jacobian_start_date(config)
+    timestep_hours = get_cycle_timestep_hours(config)
+    return jacobian_start_date + np.timedelta64((cycle_hour - 1) * timestep_hours, 'h')
+
+
+def aggregate_flux_to_cycle_state_times(
+    flux_full: np.ndarray,
+    source_time_coords: np.ndarray,
+    state_times: np.ndarray,
+    timestep_hours: int,
+) -> np.ndarray:
+    """
+    Aggregate source flux data onto the absolute cycle state timestamps.
+
+    For hourly prior flux this performs a mean over each aggregated interval; for already
+    aggregated data it reduces to selecting the matching bin.
+    """
+    if len(state_times) == 0:
+        return np.zeros((0, flux_full.shape[1]))
+
+    source_times = np.asarray(source_time_coords).astype('datetime64[ns]')
+    aggregated = np.zeros((len(state_times), flux_full.shape[1]), dtype=float)
+
+    for idx, state_time in enumerate(state_times):
+        interval_end = state_time + np.timedelta64(timestep_hours, 'h')
+        in_window = (source_times >= state_time) & (source_times < interval_end)
+        if not np.any(in_window):
+            raise ValueError(
+                f"No prior flux data found for cycle state interval "
+                f"{state_time} to {interval_end}"
+            )
+        aggregated[idx, :] = np.nanmean(flux_full[in_window, :], axis=0)
+
+    return aggregated
 
 
 def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
@@ -226,6 +391,7 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
     print("\n...Loading Jacobian dimensions...")
     n_grid_jac = get_n_grid_from_jacobian(config)
     jacobian_start_date = get_jacobian_start_date(config)
+    sync_window_length_with_jacobian(config)
     print(f"  Jacobian grid dimension: {n_grid_jac}")
     print(f"  Jacobian start date: {jacobian_start_date}")
 
@@ -234,6 +400,12 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
 
     # 1. Compute number of cycles and window boundaries
     n_time_steps = get_n_time_steps(config)
+    jac_path = resolve_jacobian_path(config)
+    jac = xr.open_dataset(jac_path)
+    try:
+        validate_jacobian_semantics(jac, config, expected_obs_steps=n_time_steps)
+    finally:
+        jac.close()
     n_cycles = compute_n_cycles(config, n_time_steps)
 
     # Check for regional aggregation
@@ -247,7 +419,10 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
         config['n_grid'] = n_regions
         config['region_map'] = region_map
         config['region_areas'] = region_areas
-        print(f"  State dimension: {n_regions} regions x {config.get('window_length', 6)}h = {n_regions * config.get('window_length', 6)} variables")
+        config['native_region_ids'] = load_native_region_ids_from_region_map_file(config)
+        example_cycle_hours = compute_cycle_hours(1, config, n_time_steps)
+        state_bins = len(get_cycle_state_times(example_cycle_hours, config))
+        print(f"  State dimension: {n_regions} regions x {state_bins} bins = {n_regions * state_bins} variables")
     else:
         n_grid = n_grid_original
 
@@ -259,7 +434,7 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
     print(f"      n_grid: {n_grid} {'regions' if use_regional else 'grids'}")
 
     all_cycle_results = []  # Store all cycle results
-    previous_posterior = None
+    previous_posterior = None  # Store posterior from previous cycle for cycling prior
 
     # Load Jacobian once (will be sliced per cycle)
     H_full, y_full, R_full = load_all_observations(config)
@@ -273,17 +448,30 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
               f"({len(cycle_hours)} time steps)")
 
         # 3. Extract Jacobian for this cycle
-        H_cycle = extract_jacobian_for_cycle(H_full, cycle_hours, n_grid, config)
+        H_cycle_native = extract_native_jacobian_for_cycle(H_full, cycle_hours, config)
+        H_cycle = aggregate_jacobian_for_cycle(H_cycle_native, config)
 
         # 4. Extract observations for this cycle
         y_cycle = extract_obs_for_cycle(y_full, cycle_hours, config)
+        if config.get('subtract_inactive_background', False):
+            x_prior_native_background = build_cycle_prior_native(cycle_hours, config)
+            y_cycle = adjust_obs_for_inactive_background(
+                y_cycle,
+                H_cycle_native,
+                x_prior_native_background.flux,
+                config,
+            )
+            print("  Subtracted inactive-region prior background from observations")
 
         # 5. Build prior state for this cycle
-        x_prior = build_cycle_prior_from_posterior(
-            cycle_hours,
-            config,
-            previous_posterior=previous_posterior,
-        )
+        # Use posterior from previous cycle as prior (cycling mode)
+        # For cycle 1, use the original prior flux from file
+        if previous_posterior is not None:
+            x_prior = build_cycle_prior_from_posterior(cycle_hours, previous_posterior, config)
+            print(f"  Using posterior from cycle {cycle_idx-1} as prior")
+        else:
+            x_prior = build_cycle_prior(cycle_hours, config)
+            print(f"  Using original prior flux from file (cycle 1)")
 
         # 6. Build observation error covariance
         R_cycle = build_observation_error_covariance(len(y_cycle), config)
@@ -300,6 +488,9 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
             'optimization_tol': config.get('optimization_tol', 1e-6),
             'optimizer_method': config.get('optimizer_method', 'trust-constr'),
             'use_two_stage_optimization': config.get('use_two_stage_optimization', False),
+            'bias_scalar_prior': config.get('bias_scalar_prior', 0.0),
+            'bias_temporal_prior': config.get('bias_temporal_prior', 0.0),
+            'bias_spatial_prior': config.get('bias_spatial_prior', 0.0),
             'bias_scalar_enabled': config.get('bias_scalar_enabled', False),
             'bias_scalar_unc': config.get('bias_scalar_unc', 0.5),
         }
@@ -324,6 +515,14 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
         # 10. Save cycle output
         save_cycle_output(result, cycle_idx, output_dir, config)
 
+        # Store posterior flux for use as prior in next cycle
+        # result.x_final is a StateVector with flux shape (n_time, n_grid)
+        previous_posterior = {
+            'flux': result.x_final.flux.copy(),  # Shape: (n_time_cycle, n_grid)
+            'cycle_hours': cycle_hours,
+            'time_coords': np.array(result.x_final.time_coords, copy=True),
+        }
+
         # 10a. Chi-squared optimization (if enabled)
         if config.get('optchi2', False) and cycle_idx % config.get('chi2_update_interval', 6) == 0:
             from fourdenvar.diagnostics.chi_squared import calculate_reduced_chi_squared, adjust_obs_error_scale
@@ -343,11 +542,6 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
 
         # 11. Store result
         all_cycle_results.append(result)
-        previous_posterior = {
-            'flux': np.array(result.x_final.flux, copy=True),
-            'time_ids': np.array(cycle_hours, dtype=int),
-            'time_coords': np.array(result.x_final.time_coords, copy=True),
-        }
 
         print(f"      Cycle {cycle_idx} complete: {result.n_iterations} iterations, "
               f"J_final={result.J_history[-1]:.6f}")
@@ -368,20 +562,35 @@ def save_prior_flux_for_post_process(config: Dict, output_dir: str) -> None:
     - prior_flux.nc with NEE and NEE_unc variables
     - true_flux.nc if biosynthType != 'None'
     """
-    import shutil
-
     prior_flux_path = config.get('prior_flux')
     output_prior_path = os.path.join(output_dir, 'prior_flux.nc')
+    flux_scale = float(config.get('flux_scale', 1.0))
+    common_attrs = {
+        'jacobian_file': '' if config.get('jacobian_file') is None else str(config.get('jacobian_file')),
+        'use_regional_aggregation': int(bool(config.get('use_regional_aggregation', False))),
+        'window_length': -1 if config.get('window_length') is None else int(config.get('window_length')),
+        'cycle_interval': -1 if config.get('cycle_interval') is None else int(config.get('cycle_interval')),
+    }
 
-    # Copy prior flux to output directory
     if os.path.exists(prior_flux_path):
-        shutil.copy(prior_flux_path, output_prior_path)
+        prior_ds = xr.open_dataset(prior_flux_path).copy()
+        if 'NEE' in prior_ds.data_vars:
+            prior_ds['NEE'] = prior_ds['NEE'] * flux_scale
+        prior_ds.attrs['flux_scale'] = flux_scale
+        prior_ds.attrs['source_role'] = 'assimilation_prior'
+        prior_ds.attrs.update(common_attrs)
+        prior_ds.to_netcdf(output_prior_path)
         print(f"...Saved prior_flux.nc: {output_prior_path}")
 
-        # Also save as true_flux.nc if biosynthType is not 'None'
-        if config.get('biosynthType', 'None') != 'None':
+    if config.get('biosynthType', 'None') != 'None':
+        true_flux_path = config.get('true_flux_path')
+        if true_flux_path and os.path.exists(true_flux_path):
             output_true_path = os.path.join(output_dir, 'true_flux.nc')
-            shutil.copy(prior_flux_path, output_true_path)
+            true_ds = xr.open_dataset(true_flux_path).copy()
+            true_ds.attrs['flux_scale'] = 1.0
+            true_ds.attrs['source_role'] = 'true_flux'
+            true_ds.attrs.update(common_attrs)
+            true_ds.to_netcdf(output_true_path)
             print(f"...Saved true_flux.nc: {output_true_path}")
 
 
@@ -429,6 +638,14 @@ def load_all_observations(config: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndar
         # Extract from variables
         H_full = list(H_ds.data_vars.values())[0].values
 
+    # Replace NaN with 0 (regions with no footprint influence)
+    # NaN values occur where STILT footprints don't reach - physically correct
+    # but breaks numerical computation (H @ x returns NaN)
+    n_nan = np.sum(np.isnan(H_full))
+    if n_nan > 0:
+        print(f"  Jacobian has {n_nan} NaN values ({100*n_nan/H_full.size:.1f}%), replacing with 0")
+        H_full = np.nan_to_num(H_full, nan=0.0)
+
     print(f"  Full Jacobian shape: {H_full.shape}")
 
     # Load observations
@@ -460,74 +677,55 @@ def load_all_observations(config: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndar
     return H_full, y_full, R_full
 
 
-def extract_jacobian_for_cycle(H_full: np.ndarray, cycle_hours: List[int],
-                                n_grid: int, config: Dict) -> np.ndarray:
+def extract_native_jacobian_for_cycle(H_full: np.ndarray, cycle_hours: List[int], config: Dict) -> np.ndarray:
     """
-    Extract Jacobian subset for a specific cycle.
-
-    Args:
-        H_full: Full Jacobian matrix
-        cycle_hours: Time steps for this cycle
-        n_grid: Number of grid cells or regions
-        config: Configuration dictionary
-
-    Returns:
-        H_cycle: Jacobian matrix for this cycle (n_obs, n_state)
+    Extract cycle Jacobian on the native Jacobian grid before runtime aggregation.
     """
-    # Get original Jacobian dimensions
-    # H_full shape: (obs_time, station, time, grid) or flattened (n_obs, n_state)
-
     if H_full.ndim == 4:
-        # 4D Jacobian: need to extract time slice
-        n_obs_time = H_full.shape[0]
+        n_obs_time_full = H_full.shape[0]
         n_station = H_full.shape[1]
-        n_time_full = H_full.shape[2]
+        n_time_offset_full = H_full.shape[2]
         n_grid_full = H_full.shape[3]
 
-        # Extract time indices for this cycle (1-based to 0-based)
-        time_indices = [t - 1 for t in cycle_hours if t <= n_time_full]
+        state_times = get_cycle_state_times(cycle_hours, config)
+        state_time_to_col = {state_time: idx for idx, state_time in enumerate(state_times)}
+        timestep_hours = get_cycle_timestep_hours(config)
+        backward_periods = int(config.get('backward_periods', len(state_times) * timestep_hours))
 
-        if len(time_indices) == 0:
-            # No valid time indices, return zeros
-            n_obs = n_obs_time * n_station
-            n_state = len(cycle_hours) * n_grid
-            return np.zeros((n_obs, n_state))
+        obs_time_indices = [t - 1 for t in cycle_hours if t <= n_obs_time_full]
+        if len(obs_time_indices) == 0:
+            print(f"  WARNING: No valid obs_time indices for cycle {cycle_hours}")
+            return np.zeros((0, len(state_times) * n_grid_full))
 
-        # Extract and reshape
-        H_extracted = H_full[:, :, time_indices, :]
+        lag_bins = get_cycle_window_length(config)
+        n_time_offset = min(n_time_offset_full, lag_bins)
+        n_obs_cycle = len(obs_time_indices) * n_station
+        H_cycle = np.zeros((n_obs_cycle, len(state_times) * n_grid_full))
 
-        # Reshape to (n_obs, n_state)
-        n_obs = H_extracted.shape[0] * H_extracted.shape[1]
-        n_state = len(time_indices) * H_extracted.shape[3]
+        row_idx = 0
+        for obs_time_idx in obs_time_indices:
+            obs_cycle_hour = obs_time_idx + 1
+            obs_time = get_obs_time_for_cycle_hour(obs_cycle_hour, config)
+            lag_start_time = obs_time - np.timedelta64(backward_periods, 'h')
 
-        H_cycle = H_extracted.reshape(n_obs, n_state)
-        print(f"  Extracted Jacobian shape: {H_cycle.shape} (n_time={len(time_indices)}, n_grid={H_extracted.shape[3]})")
+            for station_idx in range(n_station):
+                row = np.zeros((len(state_times), n_grid_full))
+                for lag_idx in range(n_time_offset):
+                    lag_time = lag_start_time + np.timedelta64(lag_idx * timestep_hours, 'h')
+                    state_col = state_time_to_col.get(lag_time)
+                    if state_col is None:
+                        continue
+                    row[state_col, :] = H_full[obs_time_idx, station_idx, lag_idx, :]
+                H_cycle[row_idx, :] = row.reshape(-1)
+                row_idx += 1
 
-        # If using regional aggregation, check if Jacobian is already regional
-        if config.get('use_regional_aggregation', False):
-            n_regions_config = config.get('n_regions', 67)
-            jacobian_file = config.get('jacobian_file', '')
-
-            # Check if Jacobian is already in regional form
-            if H_extracted.shape[3] == n_regions_config:
-                print(f"  Jacobian already regional ({n_regions_config} regions), skipping aggregation")
-                # No aggregation needed
-            else:
-                # Need to aggregate Jacobian columns
-                region_map = config.get('region_map', None)
-                n_regions = config.get('n_regions', n_grid)
-                jacobian_aggregation_method = config.get('jacobian_aggregation_method', 'sum')
-
-                from utils.regional_aggregation import aggregate_jacobian_columns
-                H_cycle = aggregate_jacobian_columns(
-                    H_cycle, region_map, n_regions,
-                    n_time_steps=len(time_indices),
-                    aggregation_method=jacobian_aggregation_method
-                )
-
+        print(f"  Extracted Jacobian for cycle: obs_times={obs_time_indices[0]+1}-{obs_time_indices[-1]+1}")
+        print(
+            f"  Jacobian shape: {H_cycle.shape} "
+            f"(n_obs={n_obs_cycle}, n_time_offset={n_time_offset}, n_grid={n_grid_full})"
+        )
+        return H_cycle
     else:
-        # Already flattened - need to extract columns for cycle time steps
-        # This requires knowing the original structure
         n_state_full = H_full.shape[1]
         n_time_full = n_state_full // config.get('n_grid', 67)
         n_grid_full = config.get('n_grid', 67)
@@ -544,31 +742,46 @@ def extract_jacobian_for_cycle(H_full: np.ndarray, cycle_hours: List[int],
             col_end = (t_idx + 1) * n_grid_full
             H_slices.append(H_full[:, col_start:col_end])
 
-        H_cycle = np.hstack(H_slices)
+        return np.hstack(H_slices)
 
-        # If using regional aggregation, check if Jacobian is already regional
-        if config.get('use_regional_aggregation', False):
-            n_regions_config = config.get('n_regions', 67)
 
-            # Check if Jacobian is already in regional form
-            if n_grid_full == n_regions_config:
-                print(f"  Jacobian already regional ({n_regions_config} regions), skipping aggregation")
-                # No aggregation needed
-            else:
-                region_map = config.get('region_map', None)
-                n_regions = config.get('n_regions', n_grid)
-                jacobian_aggregation_method = config.get('jacobian_aggregation_method', 'sum')
+def aggregate_jacobian_for_cycle(H_cycle_native: np.ndarray, config: Dict) -> np.ndarray:
+    """
+    Aggregate native-cycle Jacobian to the current state space if needed.
+    """
+    if not config.get('use_regional_aggregation', False):
+        print(f"  Cycle Jacobian shape: {H_cycle_native.shape}")
+        return H_cycle_native
 
-                from utils.regional_aggregation import aggregate_jacobian_columns
-                H_cycle = aggregate_jacobian_columns(
-                    H_cycle, region_map, n_regions,
-                    n_time_steps=len(time_indices),
-                    aggregation_method=jacobian_aggregation_method
-                )
+    n_regions_config = config.get('n_regions', 67)
+    n_grid_full = get_native_jacobian_grid_count(config)
 
+    if n_grid_full == n_regions_config:
+        print(f"  Jacobian already regional ({n_regions_config} regions), skipping aggregation")
+        print(f"  Cycle Jacobian shape: {H_cycle_native.shape}")
+        return H_cycle_native
+
+    region_map = config.get('region_map', None)
+    jacobian_aggregation_method = config.get('jacobian_aggregation_method', 'sum')
+
+    from utils.regional_aggregation import aggregate_jacobian_columns
+    H_cycle = aggregate_jacobian_columns(
+        H_cycle_native, region_map, n_regions_config,
+        n_time_steps=H_cycle_native.shape[1] // n_grid_full,
+        aggregation_method=jacobian_aggregation_method
+    )
+    print(f"  Aggregated Jacobian shape: {H_cycle.shape}")
     print(f"  Cycle Jacobian shape: {H_cycle.shape}")
-
     return H_cycle
+
+
+def extract_jacobian_for_cycle(H_full: np.ndarray, cycle_hours: List[int],
+                                n_grid: int, config: Dict) -> np.ndarray:
+    """
+    Extract Jacobian subset for a specific cycle in the configured state space.
+    """
+    H_cycle_native = extract_native_jacobian_for_cycle(H_full, cycle_hours, config)
+    return aggregate_jacobian_for_cycle(H_cycle_native, config)
 
 
 def extract_obs_for_cycle(y_full: np.ndarray, cycle_hours: List[int],
@@ -576,24 +789,89 @@ def extract_obs_for_cycle(y_full: np.ndarray, cycle_hours: List[int],
     """
     Extract observation subset for a specific cycle.
 
-    For simplicity, use all observations (they will be mapped to cycle time steps
-    via the Jacobian).
+    For cycling 4DEnVar, extract observations corresponding to the cycle's time window.
 
     Args:
-        y_full: Full observation vector
-        cycle_hours: Time steps for this cycle
+        y_full: Full observation vector (n_obs_full,) or (n_obs_time, n_station)
+        cycle_hours: Time steps for this cycle (1-based indices)
         config: Configuration dictionary
 
     Returns:
-        y_cycle: Observation vector for this cycle
+        y_cycle: Observation vector for this cycle (n_obs_cycle,)
     """
-    # For now, use all observations
-    # The Jacobian will map them to the correct time steps
-    return y_full.copy()
+    # Convert cycle_hours to 0-based indices
+    time_indices = [t - 1 for t in cycle_hours]
+
+    # Determine shape of y_full
+    if y_full.ndim == 1:
+        # Flattened vector: need to know the original structure
+        # Assume y_full = (obs_time * station).flatten()
+        n_obs_full = len(y_full)
+        n_station = config.get('n_stations', 2)
+        n_obs_time_full = n_obs_full // n_station
+
+        # Extract observations for each time step and station
+        y_slices = []
+        for t_idx in time_indices:
+            if t_idx < n_obs_time_full:
+                for s in range(n_station):
+                    idx = t_idx * n_station + s
+                    if idx < n_obs_full:
+                        y_slices.append(y_full[idx])
+        y_cycle = np.array(y_slices)
+    elif y_full.ndim == 2:
+        # 2D array: (obs_time, station) or (station, obs_time)
+        # Determine which dimension is obs_time
+        if y_full.shape[0] >= y_full.shape[1]:
+            # Likely (obs_time, station)
+            obs_time_indices = [t - 1 for t in cycle_hours if t <= y_full.shape[0]]
+            y_cycle = y_full[np.ix_(obs_time_indices, range(y_full.shape[1]))].flatten()
+        else:
+            # Likely (station, obs_time)
+            obs_time_indices = [t - 1 for t in cycle_hours if t <= y_full.shape[1]]
+            y_cycle = y_full[np.ix_(range(y_full.shape[0]), obs_time_indices)].flatten()
+    else:
+        raise ValueError(f"Unexpected y_full shape: {y_full.shape}")
+
+    print(f"  Extracted observations for cycle: {len(y_cycle)} values")
+    return y_cycle
+
+
+def adjust_obs_for_inactive_background(
+    y_cycle: np.ndarray,
+    h_cycle_native: np.ndarray,
+    x_prior_native: np.ndarray,
+    config: Dict,
+) -> np.ndarray:
+    """
+    Subtract the inactive-subdomain prior contribution from observations.
+
+    This is used when assimilating only an active subset of native regions while
+    treating the excluded native regions as fixed background.
+    """
+    if not config.get('subtract_inactive_background', False):
+        return y_cycle
+
+    active_native_regions = config.get('native_region_ids', [])
+    if not active_native_regions:
+        return y_cycle
+
+    n_native_regions = x_prior_native.shape[1]
+    inactive_native_regions = sorted(set(range(n_native_regions)) - set(int(r) for r in active_native_regions))
+    if not inactive_native_regions:
+        return y_cycle
+
+    n_state_bins = x_prior_native.shape[0]
+    inactive_cols = []
+    for t in range(n_state_bins):
+        inactive_cols.extend([t * n_native_regions + region_id for region_id in inactive_native_regions])
+
+    background = h_cycle_native[:, inactive_cols] @ x_prior_native[:, inactive_native_regions].reshape(-1)
+    return y_cycle - background
 
 
 def regrid_flux_to_jacobian_grid(flux_full: np.ndarray, n_source_grids: int,
-                                  n_target_grids: int, config: Dict) -> np.ndarray:
+                                 n_target_grids: int, config: Dict) -> np.ndarray:
     """
     Regrid flux from source grid to target jacobian grid using regional aggregation.
 
@@ -740,44 +1018,124 @@ def regrid_flux_to_jacobian_grid(flux_full: np.ndarray, n_source_grids: int,
     return flux_regridded
 
 
-def _normalize_time_ids(time_ids: List[int]) -> List[int]:
-    """Normalize time ids to a flat list of ints."""
-    return [int(t) for t in np.asarray(time_ids).reshape(-1).tolist()]
+def get_cycle_timestep_hours(config: Dict) -> int:
+    """
+    Get the cycle time-step length in hours from configuration.
+
+    The cycling code operates on aggregated flux/observation steps rather than
+    raw hourly indices. Most configs use `sub_daily_agg: '3h'`, but some runs
+    use hourly windows.
+    """
+    step = str(config.get('sub_daily_agg', config.get('obs_agg', '3h'))).strip().lower()
+
+    if step.endswith('h'):
+        step = step[:-1]
+
+    try:
+        hours = int(float(step))
+    except ValueError:
+        hours = 3
+
+    return max(1, hours)
 
 
-def _build_time_lookup(
-    flux: np.ndarray,
-    time_ids: List[int],
-    time_coords: Optional[np.ndarray],
-    source_label: str,
-) -> Dict[int, Dict[str, np.ndarray]]:
-    """Build a time-id lookup for flux slices and coordinates."""
-    normalized_time_ids = _normalize_time_ids(time_ids)
-    if flux.shape[0] != len(normalized_time_ids):
-        raise ValueError(
-            f"{source_label} has {flux.shape[0]} flux slices but {len(normalized_time_ids)} time ids"
-        )
-    if time_coords is not None and len(time_coords) != len(normalized_time_ids):
-        raise ValueError(
-            f"{source_label} has {len(time_coords)} time coords but {len(normalized_time_ids)} time ids"
-        )
+def build_cycle_prior_from_posterior(cycle_hours: List[int], previous_posterior: Dict,
+                                      config: Dict) -> StateVector:
+    """
+    Build prior state for a cycle using posterior from the previous cycle.
 
-    lookup: Dict[int, Dict[str, np.ndarray]] = {}
-    for idx, time_id in enumerate(normalized_time_ids):
-        if time_id in lookup:
-            raise ValueError(f"Duplicate time_id {time_id} found in {source_label}")
-        lookup[time_id] = {
-            'flux': np.array(flux[idx], copy=True),
-            'time_coord': None if time_coords is None else np.array(time_coords[idx], copy=True),
-        }
-    return lookup
+    In cycling 4DEnVar, the posterior from the previous cycle becomes the prior
+    for the next cycle. This function extracts the appropriate time window from
+    the stored posterior flux.
+
+    Args:
+        cycle_hours: Time steps for this cycle
+        previous_posterior: Dictionary containing:
+            - 'flux': Posterior flux from previous cycle (n_time_prev, n_grid)
+            - 'cycle_hours': Cycle hours from previous cycle
+        config: Configuration dictionary
+
+    Returns:
+        x_prior: Prior state vector (initialized from previous posterior)
+    """
+    from fourdenvar.core.state_vector import StateVector
+
+    prev_flux = previous_posterior['flux']  # Shape: (n_time_prev, n_grid)
+    prev_cycle_hours = previous_posterior.get('cycle_hours', [])
+    prev_time_coords = previous_posterior.get('time_coords')
+
+    x_prior = build_cycle_prior(cycle_hours, config)
+    flux_cycle = x_prior.flux.copy()
+
+    if prev_time_coords is None:
+        prev_time_coords = get_cycle_state_times(prev_cycle_hours, config)
+    prev_time_coords = np.asarray(prev_time_coords).astype('datetime64[ns]')
+    current_time_coords = np.asarray(x_prior.time_coords).astype('datetime64[ns]')
+
+    prev_time_to_idx = {time_coord: idx for idx, time_coord in enumerate(prev_time_coords)}
+    overlap_count = 0
+    for curr_idx, time_coord in enumerate(current_time_coords):
+        prev_idx = prev_time_to_idx.get(time_coord)
+        if prev_idx is None or prev_idx >= prev_flux.shape[0]:
+            continue
+        flux_cycle[curr_idx, :] = prev_flux[prev_idx, :]
+        overlap_count += 1
+
+    updated_prior = StateVector(
+        flux=flux_cycle,
+        time_coords=x_prior.time_coords,
+        grid_coords=x_prior.grid_coords,
+    )
+
+    print(
+        f"  Prior built from previous cycle posterior: shape={flux_cycle.shape}, "
+        f"overlap_bins={overlap_count}/{len(current_time_coords)}"
+    )
+
+    return updated_prior
 
 
-def _load_prior_flux_matrix(config: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load and preprocess the full prior flux matrix along with time metadata."""
+def build_cycle_prior(cycle_hours: List[int], config: Dict) -> StateVector:
+    """
+    Build prior state for a specific cycle in the configured state space.
+    """
+    x_prior_native = build_cycle_prior_native(cycle_hours, config)
+
+    if not config.get('use_regional_aggregation', False):
+        return x_prior_native
+
+    n_regions = config.get('n_regions', x_prior_native.flux.shape[1])
+    if x_prior_native.flux.shape[1] == n_regions:
+        return x_prior_native
+
+    region_map = config.get('region_map', None)
+    region_areas = config.get('region_areas', None)
+    flux_aggregation_method = config.get('flux_aggregation_method', 'mean')
+
+    flux_data = aggregate_flux_to_regions(
+        x_prior_native.flux, region_map, n_regions, region_areas, flux_aggregation_method
+    )
+
+    grid_coords = np.array([(i, 0) for i in range(flux_data.shape[1])], dtype=object)
+    return StateVector(
+        flux=flux_data,
+        time_coords=x_prior_native.time_coords,
+        grid_coords=grid_coords,
+    )
+
+
+def build_cycle_prior_native(cycle_hours: List[int], config: Dict) -> StateVector:
+    """
+    Build prior state for a specific cycle on the native Jacobian grid.
+    """
+    # Load prior flux
     prior_flux_path = config.get('prior_flux')
     prior_flux = xr.open_dataset(prior_flux_path)
 
+    state_times = get_cycle_state_times(cycle_hours, config)
+    timestep_hours = get_cycle_timestep_hours(config)
+
+    # Extract flux data
     if 'NEE' in prior_flux.data_vars:
         flux_full = prior_flux['NEE'].values
     else:
@@ -786,33 +1144,48 @@ def _load_prior_flux_matrix(config: Dict) -> Tuple[np.ndarray, np.ndarray, np.nd
     # Handle different flux dimensions
     if flux_full.ndim == 3:
         # (time, lat, lon) - need to handle grid mapping
+        # Load grid to get land mask - use configured prior_flux_grid_file
         input_dir = config.get('input_dir', 'input_dir')
         grid_file = config.get('prior_flux_grid_file', config.get('grid_file', 'grid.nc'))
         grid_path = os.path.join(input_dir, 'grid', grid_file)
 
+        # Check if we need to regrid from prior flux lat/lon to jacobian grid
+        # This is needed when prior flux grid (Biome_CenW: 81x128) differs from
+        # target grid (grid3: 171x198 with 67 regions)
         jacobian_grid_file = config.get('jacobian_file', None)
         use_regional = config.get('use_regional_aggregation', False)
-        n_regions = config.get('n_regions', 67)
+        native_jacobian_grids = get_native_jacobian_grid_count(config)
 
         if (jacobian_grid_file and use_regional and
             os.path.exists(grid_path) and flux_full.shape[1:] != (171, 198)):
+            # Grids are incompatible - need to regrid using lat/lon interpolation
             orig_shape = flux_full.shape  # (time, lat, lon)
+            # Load source (prior flux) and target (jacobian) grids
             flux_full = regrid_flux_to_jacobian_grid(
-                flux_full, flux_full.shape[1] * flux_full.shape[2], n_regions, config
+                flux_full, flux_full.shape[1] * flux_full.shape[2], native_jacobian_grids, config
             )
+            n_grid_total = native_jacobian_grids
+            # flux_full is now (time, n_regions)
             print(f"  ... regridded flux from {orig_shape} to {flux_full.shape} via lat/lon interpolation")
-            skip_regional_agg = True
+            # Keep regional aggregation enabled. Regridding lands us on the native
+            # Jacobian grid; custom region_map may still merge those native columns.
+            skip_regional_agg = False
         elif os.path.exists(grid_path):
+            # Grids are compatible - use original reshape logic
             skip_regional_agg = False
             grid_ds = xr.open_dataset(grid_path)
             land = grid_ds['land'].values if 'land' in grid_ds else None
             grididx = grid_ds['grididx'].values if 'grididx' in grid_ds else None
 
             if land is not None and grididx is not None:
+                # Get land grid indices
                 land_mask = (land == 1)
                 land_grididx = np.unique(grididx[land_mask])
 
+                # Reshape flux: extract land grids only
+                n_lat, n_lon = flux_full.shape[1], flux_full.shape[2]
                 flux_land = np.zeros((flux_full.shape[0], len(land_grididx)))
+
                 for i, gid in enumerate(land_grididx):
                     lat_idx, lon_idx = np.where(grididx == gid)
                     if len(lat_idx) > 0:
@@ -821,140 +1194,52 @@ def _load_prior_flux_matrix(config: Dict) -> Tuple[np.ndarray, np.ndarray, np.nd
                 flux_full = flux_land
                 print(f"  ...reshaped flux from (time, lat, lon) to (time, {len(land_grididx)} grid)")
             else:
+                # No land mask, flatten all grids
                 flux_full = flux_full.reshape(flux_full.shape[0], -1)
+                n_grid_total = flux_full.shape[1]
         else:
+            # No grid file, flatten
             skip_regional_agg = False
             flux_full = flux_full.reshape(flux_full.shape[0], -1)
+            n_grid_total = flux_full.shape[1]
     else:
         skip_regional_agg = False
 
+    # Now flux_full should be (time, n_grid)
     n_grid_total = flux_full.shape[1]
 
+    # Check if we need to regrid from prior flux grid to jacobian grid
+    # (this is a second check in case flux was already (time, n_grid) format)
     jacobian_grid_file = config.get('jacobian_file', None)
     if jacobian_grid_file and config.get('use_regional_aggregation', False):
-        n_regions = config.get('n_regions', 67)
-        if n_grid_total != n_regions:
+        native_jacobian_grids = get_native_jacobian_grid_count(config)
+        if n_grid_total != native_jacobian_grids:
+            # Need to regrid flux onto the native Jacobian grid first. Any additional
+            # state-space reduction (e.g. 67 -> 26 regions) happens via region_map below.
+            # Use nearest neighbor or area-weighted regridding
             flux_full = regrid_flux_to_jacobian_grid(
-                flux_full, n_grid_total, n_regions, config
+                flux_full, n_grid_total, native_jacobian_grids, config
             )
-            print(f"  ... regridded flux from {n_grid_total} grids to {n_regions} jacobian grids")
-            n_grid_total = n_regions
-            skip_regional_agg = True
+            print(
+                f"  ... regridded flux from {n_grid_total} grids "
+                f"to {native_jacobian_grids} native jacobian grids"
+            )
+            n_grid_total = native_jacobian_grids
+            skip_regional_agg = False
 
-    if config.get('use_regional_aggregation', False) and not skip_regional_agg:
-        region_map = config.get('region_map', None)
-        n_regions = config.get('n_regions', 67)
-        region_areas = config.get('region_areas', None)
-        flux_aggregation_method = config.get('flux_aggregation_method', 'mean')
+    flux_full_cycle = aggregate_flux_to_cycle_state_times(
+        flux_full[:, :min(flux_full.shape[1], n_grid_total)],
+        prior_flux['time'].values,
+        state_times,
+        timestep_hours,
+    )
+    flux_data = flux_full_cycle
 
-        from utils.regional_aggregation import aggregate_flux_to_regions
-        flux_full = aggregate_flux_to_regions(
-            flux_full, region_map, n_regions,
-            region_areas, flux_aggregation_method
-        )
-
+    # Apply flux scale
     flux_scale = config.get('flux_scale', 0.5)
-    flux_full = flux_full * flux_scale
+    flux_data = flux_data * flux_scale
 
-    time_ids = np.arange(1, flux_full.shape[0] + 1)
-    if 'time_ids' in prior_flux.coords:
-        time_ids = np.asarray(prior_flux['time_ids'].values)
-    elif 'time_ids' in prior_flux.data_vars:
-        time_ids = np.asarray(prior_flux['time_ids'].values)
-    elif 'time' in prior_flux.coords and np.issubdtype(prior_flux['time'].dtype, np.integer):
-        time_ids = np.asarray(prior_flux['time'].values)
-
-    if 'time' in prior_flux.coords:
-        time_coords = np.asarray(prior_flux['time'].values)
-    elif 'time_coords' in prior_flux.coords:
-        time_coords = np.asarray(prior_flux['time_coords'].values)
-    else:
-        jacobian_start_date = get_jacobian_start_date(config)
-        time_coords = np.array([
-            jacobian_start_date + np.timedelta64((int(time_id) - 1) * 3, 'h')
-            for time_id in np.asarray(time_ids).reshape(-1)
-        ])
-
-    if len(time_ids) != flux_full.shape[0]:
-        raise ValueError(
-            f"Prior time metadata length {len(time_ids)} does not match flux slices {flux_full.shape[0]}"
-        )
-    if len(time_coords) != flux_full.shape[0]:
-        raise ValueError(
-            f"Prior time coordinate length {len(time_coords)} does not match flux slices {flux_full.shape[0]}"
-        )
-
-    return flux_full, np.asarray(time_ids), np.asarray(time_coords)
-
-
-def load_original_prior_slices(
-    requested_time_ids: List[int],
-    config: Dict,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Load original prior slices for the requested time ids in request order."""
-    flux_full, time_ids, time_coords = _load_prior_flux_matrix(config)
-    source_lookup = _build_time_lookup(flux_full, time_ids, time_coords, "original prior")
-
-    requested_flux = []
-    requested_coords = []
-    for time_id in _normalize_time_ids(requested_time_ids):
-        if time_id not in source_lookup:
-            raise ValueError(f"Requested time_id {time_id} not found in original prior source")
-        requested_flux.append(source_lookup[time_id]['flux'])
-        requested_coords.append(source_lookup[time_id]['time_coord'])
-
-    return np.stack(requested_flux, axis=0), np.asarray(requested_coords)
-
-
-def build_cycle_prior_from_posterior(
-    cycle_hours: List[int],
-    config: Dict,
-    previous_posterior: Optional[Dict[str, np.ndarray]] = None,
-) -> StateVector:
-    """
-    Build prior state for a specific cycle.
-
-    Args:
-        cycle_hours: Time steps for this cycle
-        config: Configuration dictionary
-
-    Returns:
-        x_prior: Prior state vector
-    """
-    requested_time_ids = _normalize_time_ids(cycle_hours)
-    original_flux, original_time_coords = load_original_prior_slices(requested_time_ids, config)
-
-    if previous_posterior is None:
-        flux_data = original_flux
-        time_coords = original_time_coords
-    else:
-        previous_lookup = _build_time_lookup(
-            previous_posterior['flux'],
-            previous_posterior['time_ids'],
-            previous_posterior['time_coords'],
-            "previous posterior",
-        )
-
-        flux_rows = []
-        time_coord_rows = []
-        for idx, time_id in enumerate(requested_time_ids):
-            if time_id in previous_lookup:
-                source_row = previous_lookup[time_id]
-            else:
-                source_row = {
-                    'flux': original_flux[idx],
-                    'time_coord': original_time_coords[idx],
-                }
-            flux_rows.append(source_row['flux'])
-            time_coord_rows.append(source_row['time_coord'])
-
-        flux_data = np.stack(flux_rows, axis=0)
-        time_coords = np.asarray(time_coord_rows)
-
-    if flux_data.shape[0] != len(requested_time_ids):
-        raise ValueError(
-            f"Assembled cycle prior has {flux_data.shape[0]} time slices but {len(requested_time_ids)} were requested"
-        )
+    time_coords = state_times
 
     # Create grid coordinates
     n_grid_actual = flux_data.shape[1]
@@ -965,11 +1250,6 @@ def build_cycle_prior_from_posterior(
         time_coords=time_coords,
         grid_coords=grid_coords
     )
-
-
-def build_cycle_prior(cycle_hours: List[int], config: Dict) -> StateVector:
-    """Backward-compatible wrapper for loading a cycle prior without a posterior stitch."""
-    return build_cycle_prior_from_posterior(cycle_hours, config, previous_posterior=None)
 
 
 def build_observation_error_covariance(n_obs: int, config: Dict) -> np.ndarray:
@@ -995,6 +1275,40 @@ def build_observation_error_covariance(n_obs: int, config: Dict) -> np.ndarray:
     return R
 
 
+def _build_temporal_correlation_matrix(time_coords: np.ndarray, corr_len_hours: float) -> np.ndarray:
+    """Build state-time correlation matrix on aggregated time bins."""
+    if corr_len_hours is None or corr_len_hours <= 0:
+        return np.eye(len(time_coords))
+
+    time_hours = np.array([t.astype('datetime64[h]').astype(int) for t in time_coords], dtype=float)
+    dt = np.abs(time_hours[:, None] - time_hours[None, :])
+    return np.exp(-(dt / float(corr_len_hours)))
+
+
+def _build_spatial_correlation_matrix(grid_coords: np.ndarray, corr_len_km: float) -> np.ndarray:
+    """Build region-space correlation matrix using current state-space centroids."""
+    if corr_len_km is None or corr_len_km <= 0:
+        return np.eye(len(grid_coords))
+
+    coords = np.array([[float(lat), float(lon)] for lat, lon in grid_coords], dtype=float)
+    dist_km = 6371.0 * haversine_distances(np.radians(coords))
+    return np.exp(-(dist_km / float(corr_len_km)))
+
+
+def _build_correlated_background_covariance(
+    x_prior: StateVector,
+    variance_scale: float,
+    spatial_corr_len_km: float,
+    temporal_corr_len_hours: float,
+) -> np.ndarray:
+    """Build separable B = sigma^2 * kron(C_t, C_s) on the current state space."""
+    c_t = _build_temporal_correlation_matrix(x_prior.time_coords, temporal_corr_len_hours)
+    c_s = _build_spatial_correlation_matrix(x_prior.grid_coords, spatial_corr_len_km)
+    corr = np.kron(c_t, c_s)
+    np.fill_diagonal(corr, 1.0)
+    return corr * variance_scale
+
+
 def build_background_error_covariance(x_prior: StateVector, config: Dict) -> Tuple[np.ndarray, np.ndarray]:
     """
     Build background error covariance matrices B_static and B_flow.
@@ -1011,9 +1325,25 @@ def build_background_error_covariance(x_prior: StateVector, config: Dict) -> Tup
     B_scale_static = config.get('B_scale_static', 3.0e-10)
     B_scale_flow = config.get('B_scale_flow', 1.5e-10)
 
-    # Diagonal covariance matrices
-    B_static = np.eye(n_state) * B_scale_static
-    B_flow = np.eye(n_state) * B_scale_flow
+    if config.get('B_spatial_corr', False):
+        spatial_corr_len_km = config.get('B_spatial_corr_len', config.get('spatial_corr_len', None))
+        temporal_corr_len_hours = config.get('B_temporal_corr_len', config.get('temporal_corr_len', None))
+        B_static = _build_correlated_background_covariance(
+            x_prior,
+            variance_scale=B_scale_static,
+            spatial_corr_len_km=spatial_corr_len_km,
+            temporal_corr_len_hours=temporal_corr_len_hours,
+        )
+        B_flow = _build_correlated_background_covariance(
+            x_prior,
+            variance_scale=B_scale_flow,
+            spatial_corr_len_km=spatial_corr_len_km,
+            temporal_corr_len_hours=temporal_corr_len_hours,
+        )
+    else:
+        # Diagonal covariance matrices
+        B_static = np.eye(n_state) * B_scale_static
+        B_flow = np.eye(n_state) * B_scale_flow
 
     print(f"  B_static scale: {B_scale_static:.1e}, B_flow scale: {B_scale_flow:.1e}")
 

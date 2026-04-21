@@ -1,0 +1,4 @@
+# Deployment
+```
+cp -ra config ../
+```

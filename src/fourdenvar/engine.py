@@ -48,6 +48,26 @@ class FourDEnVarEngine:
         """
         self.config = config
 
+    def _build_bias_prior_vector(self, bias_models: Optional[List[BiasModel]]) -> np.ndarray:
+        """Build initial bias parameters from configured prior values."""
+        if not bias_models:
+            return np.zeros(0)
+
+        bias_prior = []
+        for model in bias_models:
+            model_name = model.__class__.__name__
+            if model_name == 'ScalarBiasModel':
+                prior = self.config.get('bias_scalar_prior', 0.0)
+            elif model_name == 'TemporalBiasModel':
+                prior = self.config.get('bias_temporal_prior', 0.0)
+            elif model_name == 'SpatialBiasModel':
+                prior = self.config.get('bias_spatial_prior', 0.0)
+            else:
+                prior = 0.0
+            bias_prior.extend([prior] * model.get_beta_size())
+
+        return np.array(bias_prior, dtype=float)
+
     def run(self,
             x_prior: StateVector,
             H: np.ndarray,
@@ -143,10 +163,12 @@ class FourDEnVarEngine:
         # 如果有偏差模型，需要构建扩展状态向量（通量 + 偏差参数）
         if bias_models:
             n_bias = sum([m.get_beta_size() for m in bias_models])
-            x0 = np.concatenate([x_b.copy(), np.zeros(n_bias)])
+            bias_prior = self._build_bias_prior_vector(bias_models)
+            x0 = np.concatenate([x_b.copy(), bias_prior])
         else:
             x0 = x_b.copy()
             n_bias = 0
+            bias_prior = np.zeros(0)
 
         # Check if two-stage optimization is enabled
         use_two_stage = self.config.get('use_two_stage_optimization', False)
@@ -183,11 +205,11 @@ class FourDEnVarEngine:
 
             def fun_stage1(x):
                 # 扩展状态向量，beta=0
-                x_ext = np.concatenate([x, np.zeros(n_bias)])
+                x_ext = np.concatenate([x, bias_prior])
                 return fun(x_ext)
 
             def grad_stage1(x):
-                x_ext = np.concatenate([x, np.zeros(n_bias)])
+                x_ext = np.concatenate([x, bias_prior])
                 g = grad(x_ext)
                 return g[:n_state]
 
@@ -196,7 +218,7 @@ class FourDEnVarEngine:
 
             # 第二阶段：固定通量，只优化 beta
             print("    阶段 2: 固定通量，优化 beta...")
-            x0_stage2 = np.zeros(n_bias)
+            x0_stage2 = bias_prior.copy()
 
             def fun_stage2(beta):
                 # 扩展状态向量，通量固定
@@ -253,9 +275,8 @@ class FourDEnVarEngine:
                 x_prior.time_coords,
                 x_prior.grid_coords
             )
-            # DO NOT apply bias correction in cycling mode - it compounds across cycles
-            # The optimized flux from Stage 1 is the posterior
-            # x_post.flux = x_post.flux  # unchanged
+            if not self.config.get('use_cycling', False):
+                x_post.flux = cost_fn._apply_bias(x_post.flux)
         else:
             x_final_flat = opt_result.x
             x_post = StateVector.from_flat(
@@ -280,8 +301,27 @@ class FourDEnVarEngine:
         # Compute y_prior and y_posterior if H is available
         if H_matrix is not None:
             x_prior_flat = x_prior.to_flat()
-            y_prior_calc = H_matrix @ x_prior_flat[:len(H_matrix.T)]
-            y_posterior_calc = H_matrix @ opt_result.x[:len(H_matrix.T)]
+            n_state = len(x_prior_flat)
+
+            # Compute H @ x for prior and posterior
+            # Note: x_prior_flat and opt_result.x contain flux values (mol/m2/s)
+            # H_matrix units: ppm/(mol/m2/s) (due to 1e6 scaling in stilt2dilution)
+            # So flux should be in mol/m2/s (no conversion needed)
+            # Also: H_matrix may contain NaN for invalid grid points, replace with 0
+            H_safe = np.nan_to_num(H_matrix, nan=0.0)  # Replace NaN with 0
+
+            # Ensure dimension match: H_matrix shape is (n_obs, n_state_H)
+            # x_prior_flat shape is (n_state,)
+            # opt_result.x may be longer if bias_models are used (includes bias parameters)
+            n_state_H = H_matrix.shape[1] if len(H_matrix.shape) > 1 else len(H_matrix)
+            n_state_min = min(n_state_H, n_state)
+
+            # No unit conversion needed - H is in ppm/(mol/m2/s) and flux is in mol/m2/s
+            y_prior_calc = H_safe[:, :n_state_min] @ x_prior_flat[:n_state_min]
+
+            # For posterior, only use flux part of opt_result.x (exclude bias parameters)
+            x_posterior_flat = opt_result.x[:n_state]
+            y_posterior_calc = H_safe[:, :n_state_min] @ x_posterior_flat[:n_state_min]
         else:
             y_prior_calc = None
             y_posterior_calc = None
