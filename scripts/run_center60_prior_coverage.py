@@ -23,9 +23,8 @@ def crop_grid_to_prior_bounds(grid: xr.Dataset, bounds: dict[str, float]) -> xr.
     in_lon = (grid["lon"] >= bounds["lon_min"]) & (grid["lon"] <= bounds["lon_max"])
     cropped = grid.sel(lat=in_lat, lon=in_lon).copy()
     if "land" in cropped:
-        outside_land = cropped["land"].values != 1
         if "grididx" in cropped:
-            cropped["grididx"].values[outside_land] = np.nan
+            cropped["grididx"] = cropped["grididx"].where(cropped["land"] == 1)
         if "regidx" in cropped:
-            cropped["regidx"].values[outside_land] = np.nan
+            cropped["regidx"] = cropped["regidx"].where(cropped["land"] == 1)
     return cropped
