@@ -14,6 +14,156 @@ from util_funcs import save
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
+def _resolve_run_data_dir(config):
+    """
+    Resolve the run-scoped directory containing NetCDF outputs.
+    """
+    output_dir = config['output_dir']
+    name = config.get('name', '')
+    test_path = os.path.join(output_dir, name, 'prior_flux.nc') if name else None
+    if name and os.path.exists(test_path):
+        return os.path.join(output_dir, name)
+    return output_dir
+
+
+def _resolve_target_lat_lon_grid(config, default_grid):
+    """
+    Resolve the lat/lon target grid for post-processed flux outputs.
+    """
+    if not config.get('use_regional_aggregation', False):
+        return default_grid
+
+    input_dir = config.get('input_dir', '')
+    grid_file = config.get('prior_flux_grid_file') or config.get('grid_file') or 'grid.nc'
+    grid_path = os.path.join(input_dir, 'grid', grid_file)
+    if not os.path.exists(grid_path):
+        return default_grid
+    return xr.open_dataset(grid_path)
+
+
+def _apply_target_land_mask(dataset, target_grid):
+    """
+    Mask ocean cells after mapping onto the target lat/lon grid.
+    """
+    if 'land' not in target_grid.variables:
+        return dataset
+    return dataset.where(target_grid['land'] == 1)
+
+
+def _map_landcell_flux_to_lat_lon(dataset, target_grid):
+    """
+    Map a land-cell ordered [time, grid] or [grid] dataset back to target lat/lon.
+    """
+    land_mask = target_grid['land'].values == 1
+    n_land = int(np.sum(land_mask))
+    var_list = []
+
+    for var in dataset.data_vars:
+        values = dataset[var].values
+        if values.shape[-1] != n_land:
+            raise ValueError(
+                f"Grid length {values.shape[-1]} does not match target land-cell count {n_land}"
+            )
+
+        if values.ndim == 2:
+            mapped = np.full((values.shape[0],) + land_mask.shape, np.nan, dtype=float)
+            for time_index in range(values.shape[0]):
+                mapped[time_index][land_mask] = values[time_index]
+            var_da = xr.DataArray(
+                mapped,
+                dims=('time', 'lat', 'lon'),
+                coords={
+                    'time': dataset['time'].values,
+                    'lat': target_grid['lat'].values,
+                    'lon': target_grid['lon'].values,
+                },
+            )
+        elif values.ndim == 1:
+            mapped = np.full(land_mask.shape, np.nan, dtype=float)
+            mapped[land_mask] = values
+            var_da = xr.DataArray(
+                mapped,
+                dims=('lat', 'lon'),
+                coords={
+                    'lat': target_grid['lat'].values,
+                    'lon': target_grid['lon'].values,
+                },
+            )
+        else:
+            raise ValueError(f"Unsupported dataset rank for land-cell mapping: {values.ndim}")
+
+        var_list.append(var_da.to_dataset(name=var))
+
+    return xr.merge(var_list)
+
+
+def _regrid_lat_lon_flux_to_target(dataset, target_grid):
+    """
+    Regrid a lat/lon flux dataset onto the target lat/lon grid using nearest neighbor.
+    """
+    if (
+        np.array_equal(dataset['lat'].values, target_grid['lat'].values)
+        and np.array_equal(dataset['lon'].values, target_grid['lon'].values)
+    ):
+        return _apply_target_land_mask(dataset, target_grid)
+
+    regridded = dataset.interp(
+        lat=target_grid['lat'].values,
+        lon=target_grid['lon'].values,
+        method='nearest',
+    )
+    return _apply_target_land_mask(regridded, target_grid)
+
+
+def _convert_flux_dataset_to_target_lat_lon(dataset, target_grid):
+    """
+    Convert a flux dataset from grid/landcell/regional outputs onto target lat/lon.
+    """
+    if 'lat' in dataset.dims and 'lon' in dataset.dims:
+        return _regrid_lat_lon_flux_to_target(dataset, target_grid)
+
+    if 'grid' not in dataset.dims:
+        raise ValueError("Flux dataset must contain either lat/lon or grid dimensions")
+
+    land_mask = target_grid['land'].values == 1 if 'land' in target_grid.variables else None
+    n_land = int(np.sum(land_mask)) if land_mask is not None else 0
+    n_unique_grid = len(np.unique(target_grid['grididx'].data[~np.isnan(target_grid['grididx'].data)]))
+    n_grid = dataset.sizes['grid']
+
+    if land_mask is not None and n_grid == n_land:
+        return _map_landcell_flux_to_lat_lon(dataset, target_grid)
+    if n_grid == n_unique_grid:
+        return _apply_target_land_mask(grid_to_lat_lon_coords(dataset, target_grid), target_grid)
+
+    raise ValueError(
+        f"Cannot map grid dataset of length {n_grid} onto target grid "
+        f"(land cells={n_land}, unique grididx={n_unique_grid})"
+    )
+
+
+def _summarize_flux_products(dataset):
+    """
+    Build daily and monthly summary datasets from a lat/lon flux time series.
+    """
+    if 'time' not in dataset.dims:
+        return dataset, dataset
+
+    dataset_time_sorted = dataset
+    if np.issubdtype(dataset['time'].dtype, np.datetime64):
+        dataset_time_sorted = dataset.sortby('time')
+
+    if 't' in dataset.coords:
+        daily = dataset_time_sorted.groupby('t').mean()
+    elif np.issubdtype(dataset_time_sorted['time'].dtype, np.datetime64):
+        daily = dataset_time_sorted.resample(time='1D').mean()
+    else:
+        daily = dataset_time_sorted
+
+    monthly = dataset_time_sorted.mean('time')
+    return daily, monthly
+
+
+# -----------------------------------------------------------------------------
 def grid_to_lat_lon_coords(x, grid):
     """
     Convert grid coords to lat/lon coords
@@ -89,22 +239,13 @@ def flux_to_lat_lon(config, grid):
     """
     Output flux on latitude-longitude grid
     """
-    # Determine output directory - files may be in output_dir or output_dir/name/
-    output_dir = config['output_dir']
-    name = config.get('name', '')
-
-    # Check if files are in a subdirectory
-    test_path = os.path.join(output_dir, name, 'prior_flux.nc') if name else None
-    if name and os.path.exists(test_path):
-        data_dir = os.path.join(output_dir, name)
-    else:
-        data_dir = output_dir
+    data_dir = _resolve_run_data_dir(config)
+    target_grid = _resolve_target_lat_lon_grid(config, grid)
 
     # Prior flux
     prior_flux = xr.open_dataset(os.path.join(data_dir, 'prior_flux.nc'))
-    prior_flux_lat_lon = grid_to_lat_lon_coords(prior_flux, grid)
-    prior_flux_daily_lat_lon = prior_flux_lat_lon.groupby('t').mean()
-    prior_flux_monthly_lat_lon = prior_flux_lat_lon.mean('time')
+    prior_flux_lat_lon = _convert_flux_dataset_to_target_lat_lon(prior_flux, target_grid)
+    prior_flux_daily_lat_lon, prior_flux_monthly_lat_lon = _summarize_flux_products(prior_flux_lat_lon)
     save(prior_flux_lat_lon, 'prior_flux_lat_lon', config)
     save(prior_flux_daily_lat_lon, 'prior_flux_daily_lat_lon', config)
     save(prior_flux_monthly_lat_lon, 'prior_flux_monthly_lat_lon', config)
@@ -114,21 +255,21 @@ def flux_to_lat_lon(config, grid):
     if not os.path.exists(post_flux_path):
         post_flux_path = os.path.join(data_dir, 'post_flux_combined.nc')
     post_flux = xr.open_dataset(post_flux_path)
-    post_flux_lat_lon = grid_to_lat_lon_coords(post_flux, grid)
-    post_flux_daily_lat_lon = post_flux_lat_lon.groupby('t').mean()
-    post_flux_monthly_lat_lon = post_flux_lat_lon.mean('time')
+    post_flux_lat_lon = _convert_flux_dataset_to_target_lat_lon(post_flux, target_grid)
+    post_flux_daily_lat_lon, post_flux_monthly_lat_lon = _summarize_flux_products(post_flux_lat_lon)
     save(post_flux_lat_lon, 'post_flux_lat_lon', config)
     save(post_flux_daily_lat_lon, 'post_flux_daily_lat_lon', config)
     save(post_flux_monthly_lat_lon, 'post_flux_monthly_lat_lon', config)
     # True flux
     if config['biosynthType'] != 'None':
         true_flux = xr.open_dataset(os.path.join(data_dir, 'true_flux.nc'))
-        true_flux_lat_lon = grid_to_lat_lon_coords(true_flux, grid)
-        true_flux_daily_lat_lon = true_flux_lat_lon.groupby('t').mean()
-        true_flux_monthly_lat_lon = true_flux_lat_lon.mean('time')
+        true_flux_lat_lon = _convert_flux_dataset_to_target_lat_lon(true_flux, target_grid)
+        true_flux_daily_lat_lon, true_flux_monthly_lat_lon = _summarize_flux_products(true_flux_lat_lon)
         save(true_flux_lat_lon, 'true_flux_lat_lon', config)
         save(true_flux_daily_lat_lon, 'true_flux_daily_lat_lon', config)
         save(true_flux_monthly_lat_lon, 'true_flux_monthly_lat_lon', config)
+    if target_grid is not grid:
+        target_grid.close()
         
 def calc_flux_sd(config):
     """
@@ -909,9 +1050,7 @@ def post_process(year, month, config):
 
     if use_cycling:
         # Cycling mode: skip steps that require error covariance files
-        # For regional mode, skip lat/lon conversion (not applicable)
-        if not use_regional:
-            flux_to_lat_lon(config, grid)
+        flux_to_lat_lon(config, grid)
         # Output flux aggregated to regions
         flux_to_reg(config, grid)
         # Output flux aggregated over New Zealand

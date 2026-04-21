@@ -15,6 +15,7 @@ from .base import (
     ensure_plot_dir,
     get_land_mask,
     have_run_outputs,
+    load_compatible_grid,
     run_output_path,
     setup_map_ax,
 )
@@ -24,8 +25,8 @@ def plot_prior_flux_monthly(config, output_path=None):
     """
     Plot monthly-mean prior flux.
     """
-    grid = xr.open_dataset(os.path.join(config["input_dir"], "grid/grid.nc"))
     prior_flux = xr.open_dataset(run_output_path(config, "prior_flux_monthly_lat_lon.nc"))
+    grid = load_compatible_grid(config, prior_flux["NEE"].shape)
 
     land_mask = get_land_mask(grid)
     data = apply_smoothing(prior_flux["NEE"].data * 1e6, land_mask, sigma=1)
@@ -66,8 +67,8 @@ def plot_post_flux_monthly(config, output_path=None):
     """
     Plot monthly-mean posterior flux.
     """
-    grid = xr.open_dataset(os.path.join(config["input_dir"], "grid/grid.nc"))
     post_flux = xr.open_dataset(run_output_path(config, "post_flux_monthly_lat_lon.nc"))
+    grid = load_compatible_grid(config, post_flux["NEE"].shape)
 
     land_mask = get_land_mask(grid)
     data = apply_smoothing(post_flux["NEE"].data * 1e6, land_mask, sigma=1)
@@ -108,9 +109,9 @@ def plot_analysis_increment_monthly(config, output_path=None):
     """
     Plot monthly analysis increment (posterior minus prior).
     """
-    grid = xr.open_dataset(os.path.join(config["input_dir"], "grid/grid.nc"))
     prior = xr.open_dataset(run_output_path(config, "prior_flux_monthly_lat_lon.nc"))
     post = xr.open_dataset(run_output_path(config, "post_flux_monthly_lat_lon.nc"))
+    grid = load_compatible_grid(config, post["NEE"].shape)
 
     increment = (post["NEE"] - prior["NEE"]).data
     land_mask = get_land_mask(grid)
@@ -153,9 +154,9 @@ def plot_uncertainty_reduction_monthly(config, output_path=None):
     """
     Plot monthly uncertainty reduction percentage.
     """
-    grid = xr.open_dataset(os.path.join(config["input_dir"], "grid/grid.nc"))
     prior_sd = xr.open_dataset(run_output_path(config, "prior_error_sd_monthly_lat_lon.nc"))
     post_sd = xr.open_dataset(run_output_path(config, "post_error_sd_monthly_lat_lon.nc"))
+    grid = load_compatible_grid(config, prior_sd["NEE_unc"].shape)
 
     reduction = ((prior_sd["NEE_unc"] - post_sd["NEE_unc"]) / prior_sd["NEE_unc"]).data
     land_mask = get_land_mask(grid)

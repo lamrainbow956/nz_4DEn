@@ -12,6 +12,7 @@ import matplotlib.ticker as mticker
 import numpy as np
 import os
 import warnings
+import xarray as xr
 
 warnings.filterwarnings(action='ignore', message='.*Mean of empty slice*')
 warnings.filterwarnings(action='ignore', message='.*divide by zero*')
@@ -139,3 +140,34 @@ def get_land_mask(grid):
         布尔数组 (True 表示陆地)
     """
     return grid['land'].data == 1
+
+
+def load_compatible_grid(config, lat_lon_shape=None):
+    """
+    Load the grid file that matches a lat/lon output product shape.
+    """
+    candidate_files = []
+    if config.get("use_regional_aggregation", False):
+        for key in ("prior_flux_grid_file", "grid_file"):
+            value = config.get(key)
+            if value:
+                candidate_files.append(value)
+    candidate_files.append("grid.nc")
+
+    seen = set()
+    input_grid_dir = os.path.join(config["input_dir"], "grid")
+    for filename in candidate_files:
+        if filename in seen:
+            continue
+        seen.add(filename)
+        grid_path = os.path.join(input_grid_dir, filename)
+        if not os.path.exists(grid_path):
+            continue
+        grid = xr.open_dataset(grid_path)
+        if lat_lon_shape is None or tuple(grid["land"].shape) == tuple(lat_lon_shape):
+            return grid
+        grid.close()
+
+    raise FileNotFoundError(
+        f"No compatible grid file found for lat/lon shape {lat_lon_shape} in {input_grid_dir}"
+    )

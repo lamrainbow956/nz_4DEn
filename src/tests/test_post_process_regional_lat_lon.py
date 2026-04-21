@@ -1,0 +1,160 @@
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import numpy as np
+import xarray as xr
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from plotting.flux_maps import plot_analysis_increment_monthly
+from post_process import post_process
+
+
+def test_regional_cycling_post_process_derives_lat_lon_flux_outputs_for_plotting():
+    tmp_root = Path.cwd() / "_codex_regional_latlon_runtime"
+    if tmp_root.exists():
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+
+    try:
+        input_dir = tmp_root / "input"
+        grid_dir = input_dir / "grid"
+        grid_dir.mkdir(parents=True, exist_ok=True)
+
+        output_dir = tmp_root / "results"
+        run_dir = output_dir / "test_run"
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        default_grid = xr.Dataset(
+            {
+                "land": (["lat", "lon"], np.ones((2, 2))),
+            },
+            coords={
+                "lat": np.array([0.0, 2.0]),
+                "lon": np.array([10.0, 40.0]),
+            },
+        )
+        default_grid.to_netcdf(grid_dir / "grid.nc")
+
+        land = np.array(
+            [
+                [1, 0, 1, 1],
+                [0, 1, 1, 0],
+                [1, 1, 0, 0],
+            ],
+            dtype=float,
+        )
+        grididx = np.array(
+            [
+                [0, np.nan, 1, 2],
+                [np.nan, 3, 4, np.nan],
+                [5, 6, np.nan, np.nan],
+            ],
+            dtype=float,
+        )
+        regidx = np.array(
+            [
+                [0, np.nan, 0, 1],
+                [np.nan, 1, 1, np.nan],
+                [2, 2, np.nan, np.nan],
+            ],
+            dtype=float,
+        )
+        regional_grid = xr.Dataset(
+            {
+                "land": (["lat", "lon"], land),
+                "grididx": (["lat", "lon"], grididx),
+                "regidx": (["lat", "lon"], regidx),
+                "area": (["lat", "lon"], np.where(np.isnan(grididx), 0.0, 1.0)),
+                "gridarea": (["grid"], np.ones(7)),
+                "regarea": (["reg"], np.array([2.0, 3.0, 2.0])),
+            },
+            coords={
+                "lat": np.array([0.0, 1.0, 2.0]),
+                "lon": np.array([10.0, 20.0, 30.0, 40.0]),
+                "grid": np.arange(7),
+                "reg": np.arange(3),
+            },
+        )
+        regional_grid.to_netcdf(grid_dir / "regional_grid.nc")
+
+        prior_flux = xr.Dataset(
+            {
+                "NEE": (
+                    ["time", "lat", "lon"],
+                    np.array(
+                        [
+                            [[1.0, 2.0], [3.0, 4.0]],
+                            [[5.0, 6.0], [7.0, 8.0]],
+                        ]
+                    ),
+                ),
+            },
+            coords={
+                "time": np.array(["2023-08-01T00:00:00", "2023-08-01T03:00:00"], dtype="datetime64[ns]"),
+                "lat": np.array([0.0, 2.0]),
+                "lon": np.array([10.0, 40.0]),
+            },
+        )
+        prior_flux.to_netcdf(run_dir / "prior_flux.nc")
+
+        posterior_flux = xr.Dataset(
+            {
+                "NEE": (
+                    ["time", "grid"],
+                    np.array(
+                        [
+                            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+                            [11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0],
+                        ]
+                    ),
+                ),
+            },
+            coords={
+                "time": np.array(["2023-08-01T00:00:00", "2023-08-01T03:00:00"], dtype="datetime64[ns]"),
+                "grid": np.arange(7),
+            },
+        )
+        posterior_flux.to_netcdf(run_dir / "post_flux_combined.nc")
+
+        config = {
+            "input_dir": str(input_dir) + os.sep,
+            "output_dir": str(output_dir) + os.sep,
+            "name": "test_run",
+            "biosynthType": "None",
+            "use_cycling": True,
+            "use_regional_aggregation": True,
+            "grid_file": "regional_grid.nc",
+            "prior_flux_grid_file": "regional_grid.nc",
+            "n_regions": 3,
+        }
+
+        post_process(2023, 8, config)
+
+        prior_monthly_path = run_dir / "prior_flux_monthly_lat_lon.nc"
+        post_monthly_path = run_dir / "post_flux_monthly_lat_lon.nc"
+        assert prior_monthly_path.exists()
+        assert post_monthly_path.exists()
+
+        post_monthly = xr.open_dataset(post_monthly_path)
+        expected_post = np.array(
+            [
+                [6.0, np.nan, 7.0, 8.0],
+                [np.nan, 9.0, 10.0, np.nan],
+                [11.0, 12.0, np.nan, np.nan],
+            ]
+        )
+        np.testing.assert_allclose(post_monthly["NEE"].values, expected_post, equal_nan=True)
+        post_monthly.close()
+
+        output_plot = tmp_root / "analysis_increment_monthly.png"
+        plot_analysis_increment_monthly(config, output_path=str(output_plot))
+
+        assert output_plot.exists()
+        assert output_plot.stat().st_size > 0
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
