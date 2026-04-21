@@ -259,6 +259,7 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
     print(f"      n_grid: {n_grid} {'regions' if use_regional else 'grids'}")
 
     all_cycle_results = []  # Store all cycle results
+    previous_posterior = None
 
     # Load Jacobian once (will be sliced per cycle)
     H_full, y_full, R_full = load_all_observations(config)
@@ -278,7 +279,11 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
         y_cycle = extract_obs_for_cycle(y_full, cycle_hours, config)
 
         # 5. Build prior state for this cycle
-        x_prior = build_cycle_prior(cycle_hours, config)
+        x_prior = build_cycle_prior_from_posterior(
+            cycle_hours,
+            config,
+            previous_posterior=previous_posterior,
+        )
 
         # 6. Build observation error covariance
         R_cycle = build_observation_error_covariance(len(y_cycle), config)
@@ -338,6 +343,11 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
 
         # 11. Store result
         all_cycle_results.append(result)
+        previous_posterior = {
+            'flux': np.array(result.x_final.flux, copy=True),
+            'time_ids': np.array(cycle_hours, dtype=int),
+            'time_coords': np.array(result.x_final.time_coords, copy=True),
+        }
 
         print(f"      Cycle {cycle_idx} complete: {result.n_iterations} iterations, "
               f"J_final={result.J_history[-1]:.6f}")
@@ -730,7 +740,177 @@ def regrid_flux_to_jacobian_grid(flux_full: np.ndarray, n_source_grids: int,
     return flux_regridded
 
 
-def build_cycle_prior(cycle_hours: List[int], config: Dict) -> StateVector:
+def _normalize_time_ids(time_ids: List[int]) -> List[int]:
+    """Normalize time ids to a flat list of ints."""
+    return [int(t) for t in np.asarray(time_ids).reshape(-1).tolist()]
+
+
+def _build_time_lookup(
+    flux: np.ndarray,
+    time_ids: List[int],
+    time_coords: Optional[np.ndarray],
+    source_label: str,
+) -> Dict[int, Dict[str, np.ndarray]]:
+    """Build a time-id lookup for flux slices and coordinates."""
+    normalized_time_ids = _normalize_time_ids(time_ids)
+    if flux.shape[0] != len(normalized_time_ids):
+        raise ValueError(
+            f"{source_label} has {flux.shape[0]} flux slices but {len(normalized_time_ids)} time ids"
+        )
+    if time_coords is not None and len(time_coords) != len(normalized_time_ids):
+        raise ValueError(
+            f"{source_label} has {len(time_coords)} time coords but {len(normalized_time_ids)} time ids"
+        )
+
+    lookup: Dict[int, Dict[str, np.ndarray]] = {}
+    for idx, time_id in enumerate(normalized_time_ids):
+        if time_id in lookup:
+            raise ValueError(f"Duplicate time_id {time_id} found in {source_label}")
+        lookup[time_id] = {
+            'flux': np.array(flux[idx], copy=True),
+            'time_coord': None if time_coords is None else np.array(time_coords[idx], copy=True),
+        }
+    return lookup
+
+
+def _load_prior_flux_matrix(config: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load and preprocess the full prior flux matrix along with time metadata."""
+    prior_flux_path = config.get('prior_flux')
+    prior_flux = xr.open_dataset(prior_flux_path)
+
+    if 'NEE' in prior_flux.data_vars:
+        flux_full = prior_flux['NEE'].values
+    else:
+        flux_full = list(prior_flux.data_vars.values())[0].values
+
+    # Handle different flux dimensions
+    if flux_full.ndim == 3:
+        # (time, lat, lon) - need to handle grid mapping
+        input_dir = config.get('input_dir', 'input_dir')
+        grid_file = config.get('prior_flux_grid_file', config.get('grid_file', 'grid.nc'))
+        grid_path = os.path.join(input_dir, 'grid', grid_file)
+
+        jacobian_grid_file = config.get('jacobian_file', None)
+        use_regional = config.get('use_regional_aggregation', False)
+        n_regions = config.get('n_regions', 67)
+
+        if (jacobian_grid_file and use_regional and
+            os.path.exists(grid_path) and flux_full.shape[1:] != (171, 198)):
+            orig_shape = flux_full.shape  # (time, lat, lon)
+            flux_full = regrid_flux_to_jacobian_grid(
+                flux_full, flux_full.shape[1] * flux_full.shape[2], n_regions, config
+            )
+            print(f"  ... regridded flux from {orig_shape} to {flux_full.shape} via lat/lon interpolation")
+            skip_regional_agg = True
+        elif os.path.exists(grid_path):
+            skip_regional_agg = False
+            grid_ds = xr.open_dataset(grid_path)
+            land = grid_ds['land'].values if 'land' in grid_ds else None
+            grididx = grid_ds['grididx'].values if 'grididx' in grid_ds else None
+
+            if land is not None and grididx is not None:
+                land_mask = (land == 1)
+                land_grididx = np.unique(grididx[land_mask])
+
+                flux_land = np.zeros((flux_full.shape[0], len(land_grididx)))
+                for i, gid in enumerate(land_grididx):
+                    lat_idx, lon_idx = np.where(grididx == gid)
+                    if len(lat_idx) > 0:
+                        flux_land[:, i] = flux_full[:, lat_idx[0], lon_idx[0]]
+
+                flux_full = flux_land
+                print(f"  ...reshaped flux from (time, lat, lon) to (time, {len(land_grididx)} grid)")
+            else:
+                flux_full = flux_full.reshape(flux_full.shape[0], -1)
+        else:
+            skip_regional_agg = False
+            flux_full = flux_full.reshape(flux_full.shape[0], -1)
+    else:
+        skip_regional_agg = False
+
+    n_grid_total = flux_full.shape[1]
+
+    jacobian_grid_file = config.get('jacobian_file', None)
+    if jacobian_grid_file and config.get('use_regional_aggregation', False):
+        n_regions = config.get('n_regions', 67)
+        if n_grid_total != n_regions:
+            flux_full = regrid_flux_to_jacobian_grid(
+                flux_full, n_grid_total, n_regions, config
+            )
+            print(f"  ... regridded flux from {n_grid_total} grids to {n_regions} jacobian grids")
+            n_grid_total = n_regions
+            skip_regional_agg = True
+
+    if config.get('use_regional_aggregation', False) and not skip_regional_agg:
+        region_map = config.get('region_map', None)
+        n_regions = config.get('n_regions', 67)
+        region_areas = config.get('region_areas', None)
+        flux_aggregation_method = config.get('flux_aggregation_method', 'mean')
+
+        from utils.regional_aggregation import aggregate_flux_to_regions
+        flux_full = aggregate_flux_to_regions(
+            flux_full, region_map, n_regions,
+            region_areas, flux_aggregation_method
+        )
+
+    flux_scale = config.get('flux_scale', 0.5)
+    flux_full = flux_full * flux_scale
+
+    time_ids = np.arange(1, flux_full.shape[0] + 1)
+    if 'time_ids' in prior_flux.coords:
+        time_ids = np.asarray(prior_flux['time_ids'].values)
+    elif 'time_ids' in prior_flux.data_vars:
+        time_ids = np.asarray(prior_flux['time_ids'].values)
+    elif 'time' in prior_flux.coords and np.issubdtype(prior_flux['time'].dtype, np.integer):
+        time_ids = np.asarray(prior_flux['time'].values)
+
+    if 'time' in prior_flux.coords:
+        time_coords = np.asarray(prior_flux['time'].values)
+    elif 'time_coords' in prior_flux.coords:
+        time_coords = np.asarray(prior_flux['time_coords'].values)
+    else:
+        jacobian_start_date = get_jacobian_start_date(config)
+        time_coords = np.array([
+            jacobian_start_date + np.timedelta64((int(time_id) - 1) * 3, 'h')
+            for time_id in np.asarray(time_ids).reshape(-1)
+        ])
+
+    if len(time_ids) != flux_full.shape[0]:
+        raise ValueError(
+            f"Prior time metadata length {len(time_ids)} does not match flux slices {flux_full.shape[0]}"
+        )
+    if len(time_coords) != flux_full.shape[0]:
+        raise ValueError(
+            f"Prior time coordinate length {len(time_coords)} does not match flux slices {flux_full.shape[0]}"
+        )
+
+    return flux_full, np.asarray(time_ids), np.asarray(time_coords)
+
+
+def load_original_prior_slices(
+    requested_time_ids: List[int],
+    config: Dict,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Load original prior slices for the requested time ids in request order."""
+    flux_full, time_ids, time_coords = _load_prior_flux_matrix(config)
+    source_lookup = _build_time_lookup(flux_full, time_ids, time_coords, "original prior")
+
+    requested_flux = []
+    requested_coords = []
+    for time_id in _normalize_time_ids(requested_time_ids):
+        if time_id not in source_lookup:
+            raise ValueError(f"Requested time_id {time_id} not found in original prior source")
+        requested_flux.append(source_lookup[time_id]['flux'])
+        requested_coords.append(source_lookup[time_id]['time_coord'])
+
+    return np.stack(requested_flux, axis=0), np.asarray(requested_coords)
+
+
+def build_cycle_prior_from_posterior(
+    cycle_hours: List[int],
+    config: Dict,
+    previous_posterior: Optional[Dict[str, np.ndarray]] = None,
+) -> StateVector:
     """
     Build prior state for a specific cycle.
 
@@ -741,133 +921,40 @@ def build_cycle_prior(cycle_hours: List[int], config: Dict) -> StateVector:
     Returns:
         x_prior: Prior state vector
     """
-    # Load prior flux
-    prior_flux_path = config.get('prior_flux')
-    prior_flux = xr.open_dataset(prior_flux_path)
+    requested_time_ids = _normalize_time_ids(cycle_hours)
+    original_flux, original_time_coords = load_original_prior_slices(requested_time_ids, config)
 
-    # Extract flux for cycle hours
-    n_time = len(cycle_hours)
-
-    # Get time indices (1-based to 0-based)
-    time_indices = [t - 1 for t in cycle_hours]
-
-    # Extract flux data
-    if 'NEE' in prior_flux.data_vars:
-        flux_full = prior_flux['NEE'].values
+    if previous_posterior is None:
+        flux_data = original_flux
+        time_coords = original_time_coords
     else:
-        flux_full = list(prior_flux.data_vars.values())[0].values
-
-    # Handle different flux dimensions
-    if flux_full.ndim == 3:
-        # (time, lat, lon) - need to handle grid mapping
-        # Load grid to get land mask - use configured prior_flux_grid_file
-        input_dir = config.get('input_dir', 'input_dir')
-        grid_file = config.get('prior_flux_grid_file', config.get('grid_file', 'grid.nc'))
-        grid_path = os.path.join(input_dir, 'grid', grid_file)
-
-        # Check if we need to regrid from prior flux lat/lon to jacobian grid
-        # This is needed when prior flux grid (Biome_CenW: 81x128) differs from
-        # target grid (grid3: 171x198 with 67 regions)
-        jacobian_grid_file = config.get('jacobian_file', None)
-        use_regional = config.get('use_regional_aggregation', False)
-        n_regions = config.get('n_regions', 67)
-
-        if (jacobian_grid_file and use_regional and
-            os.path.exists(grid_path) and flux_full.shape[1:] != (171, 198)):
-            # Grids are incompatible - need to regrid using lat/lon interpolation
-            orig_shape = flux_full.shape  # (time, lat, lon)
-            # Load source (prior flux) and target (jacobian) grids
-            flux_full = regrid_flux_to_jacobian_grid(
-                flux_full, flux_full.shape[1] * flux_full.shape[2], n_regions, config
-            )
-            n_grid_total = n_regions
-            # flux_full is now (time, n_regions)
-            print(f"  ... regridded flux from {orig_shape} to {flux_full.shape} via lat/lon interpolation")
-            # Set flag to skip subsequent regional aggregation (already done in regridding)
-            skip_regional_agg = True
-        elif os.path.exists(grid_path):
-            # Grids are compatible - use original reshape logic
-            skip_regional_agg = False
-            grid_ds = xr.open_dataset(grid_path)
-            land = grid_ds['land'].values if 'land' in grid_ds else None
-            grididx = grid_ds['grididx'].values if 'grididx' in grid_ds else None
-
-            if land is not None and grididx is not None:
-                # Get land grid indices
-                land_mask = (land == 1)
-                land_grididx = np.unique(grididx[land_mask])
-
-                # Reshape flux: extract land grids only
-                n_lat, n_lon = flux_full.shape[1], flux_full.shape[2]
-                flux_land = np.zeros((flux_full.shape[0], len(land_grididx)))
-
-                for i, gid in enumerate(land_grididx):
-                    lat_idx, lon_idx = np.where(grididx == gid)
-                    if len(lat_idx) > 0:
-                        flux_land[:, i] = flux_full[:, lat_idx[0], lon_idx[0]]
-
-                flux_full = flux_land
-                print(f"  ...reshaped flux from (time, lat, lon) to (time, {len(land_grididx)} grid)")
-            else:
-                # No land mask, flatten all grids
-                flux_full = flux_full.reshape(flux_full.shape[0], -1)
-                n_grid_total = flux_full.shape[1]
-        else:
-            # No grid file, flatten
-            skip_regional_agg = False
-            flux_full = flux_full.reshape(flux_full.shape[0], -1)
-            n_grid_total = flux_full.shape[1]
-    else:
-        skip_regional_agg = False
-
-    # Now flux_full should be (time, n_grid)
-    n_grid_total = flux_full.shape[1]
-
-    # Check if we need to regrid from prior flux grid to jacobian grid
-    # (this is a second check in case flux was already (time, n_grid) format)
-    jacobian_grid_file = config.get('jacobian_file', None)
-    if jacobian_grid_file and config.get('use_regional_aggregation', False):
-        n_regions = config.get('n_regions', 67)
-        if n_grid_total != n_regions:
-            # Need to regrid flux from n_grid_total to n_regions
-            # Use nearest neighbor or area-weighted regridding
-            flux_full = regrid_flux_to_jacobian_grid(
-                flux_full, n_grid_total, n_regions, config
-            )
-            print(f"  ... regridded flux from {n_grid_total} grids to {n_regions} jacobian grids")
-            n_grid_total = n_regions
-            skip_regional_agg = True  # Skip subsequent regional aggregation
-
-    # Handle regional vs grid data
-    if config.get('use_regional_aggregation', False) and not skip_regional_agg:
-        # Aggregate to regions
-        region_map = config.get('region_map', None)
-        n_regions = config.get('n_regions', 67)
-        region_areas = config.get('region_areas', None)
-        flux_aggregation_method = config.get('flux_aggregation_method', 'mean')
-
-        from utils.regional_aggregation import aggregate_flux_to_regions
-        flux_data = aggregate_flux_to_regions(
-            flux_full[time_indices, :], region_map, n_regions,
-            region_areas, flux_aggregation_method
+        previous_lookup = _build_time_lookup(
+            previous_posterior['flux'],
+            previous_posterior['time_ids'],
+            previous_posterior['time_coords'],
+            "previous posterior",
         )
-    else:
-        # Use grid data directly (or already regridded to regions)
-        flux_data = flux_full[np.ix_(time_indices, range(min(flux_full.shape[1], n_grid_total)))]
 
-    # Apply flux scale
-    flux_scale = config.get('flux_scale', 0.5)
-    flux_data = flux_data * flux_scale
+        flux_rows = []
+        time_coord_rows = []
+        for idx, time_id in enumerate(requested_time_ids):
+            if time_id in previous_lookup:
+                source_row = previous_lookup[time_id]
+            else:
+                source_row = {
+                    'flux': original_flux[idx],
+                    'time_coord': original_time_coords[idx],
+                }
+            flux_rows.append(source_row['flux'])
+            time_coord_rows.append(source_row['time_coord'])
 
-    # Create time coordinates based on Jacobian's start date
-    # The Jacobian defines the assimilation window - time indices are relative to its obs_time
-    jacobian_start_date = get_jacobian_start_date(config)
-    time_coords = []
-    for t_idx in time_indices:
-        # Calculate time offset from Jacobian start (each step is 3 hours)
-        time_offset = np.timedelta64(t_idx * 3, 'h')
-        time_coords.append(jacobian_start_date + time_offset)
-    time_coords = np.array(time_coords)
+        flux_data = np.stack(flux_rows, axis=0)
+        time_coords = np.asarray(time_coord_rows)
+
+    if flux_data.shape[0] != len(requested_time_ids):
+        raise ValueError(
+            f"Assembled cycle prior has {flux_data.shape[0]} time slices but {len(requested_time_ids)} were requested"
+        )
 
     # Create grid coordinates
     n_grid_actual = flux_data.shape[1]
@@ -878,6 +965,11 @@ def build_cycle_prior(cycle_hours: List[int], config: Dict) -> StateVector:
         time_coords=time_coords,
         grid_coords=grid_coords
     )
+
+
+def build_cycle_prior(cycle_hours: List[int], config: Dict) -> StateVector:
+    """Backward-compatible wrapper for loading a cycle prior without a posterior stitch."""
+    return build_cycle_prior_from_posterior(cycle_hours, config, previous_posterior=None)
 
 
 def build_observation_error_covariance(n_obs: int, config: Dict) -> np.ndarray:
