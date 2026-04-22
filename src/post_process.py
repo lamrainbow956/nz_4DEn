@@ -10,7 +10,10 @@ import os
 import pandas as pd
 import xarray as xr
 # Import custom modules
-from util_funcs import save
+from construct_jacobian import resolve_jacobian_path
+from data.obs_preprocessor import ObsPreprocessor
+from utils.regional_aggregation import aggregate_flux_to_regions, get_regional_aggregation_config
+from util_funcs import mole_fraction_to_concentration, save
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
@@ -161,6 +164,296 @@ def _summarize_flux_products(dataset):
 
     monthly = dataset_time_sorted.mean('time')
     return daily, monthly
+
+
+def _target_grid_indices(grid):
+    """
+    Return the ordered list of valid grid indices from a target grid definition.
+    """
+    unique_indices = np.unique(grid['grididx'].data[~np.isnan(grid['grididx'].data)])
+    return unique_indices.astype(int)
+
+
+def _lat_lon_to_grid_timeseries(dataset, grid):
+    """
+    Convert a lat/lon dataset into ordered [time, grid] or [grid] values.
+    """
+    flat_grididx = grid['grididx'].data.reshape(-1)
+    unique_indices = _target_grid_indices(grid)
+    var_list = []
+    coords = {'grid': unique_indices}
+
+    if 'time' in dataset.dims:
+        coords['time'] = dataset['time'].data
+
+    for var in dataset.data_vars:
+        values = dataset[var].data
+        flat_values = values.reshape((values.shape[0], -1)) if 'time' in dataset[var].dims else values.reshape(-1)
+
+        grouped = []
+        for grid_idx in unique_indices:
+            mask = flat_grididx == grid_idx
+            if 'time' in dataset[var].dims:
+                grouped.append(np.nanmean(flat_values[:, mask], axis=1))
+            else:
+                grouped.append(np.nanmean(flat_values[mask]))
+
+        grouped_array = np.stack(grouped, axis=-1) if 'time' in dataset[var].dims else np.asarray(grouped)
+        dims = ('time', 'grid') if 'time' in dataset[var].dims else ('grid',)
+        var_list.append(xr.DataArray(grouped_array, dims=dims, coords=coords).to_dataset(name=var))
+
+    return xr.merge(var_list)
+
+
+def _convert_dataset_to_target_grid(dataset, target_grid):
+    """
+    Convert a flux or SD dataset to ordered target-grid coordinates.
+    """
+    if 'grid' in dataset.dims and dataset.sizes['grid'] == len(_target_grid_indices(target_grid)):
+        if 'grid' in dataset.coords:
+            target_indices = xr.DataArray(_target_grid_indices(target_grid), dims=('grid',))
+            try:
+                return dataset.sel(grid=target_indices)
+            except Exception:
+                pass
+        return dataset
+
+    lat_lon_dataset = _convert_flux_dataset_to_target_lat_lon(dataset, target_grid)
+    return _lat_lon_to_grid_timeseries(lat_lon_dataset, target_grid)
+
+
+def _native_region_map_from_target_grid(target_grid):
+    """
+    Build a native region map in the target-grid land-cell index space.
+    """
+    land_mask = target_grid['land'].values == 1 if 'land' in target_grid.variables else ~np.isnan(target_grid['grididx'].values)
+    flat_regidx = target_grid['regidx'].values[land_mask]
+    flat_grididx = target_grid['grididx'].values[land_mask].astype(int)
+    grid_to_position = {grid_id: pos for pos, grid_id in enumerate(_target_grid_indices(target_grid))}
+
+    region_map = {}
+    for region_id in np.unique(flat_regidx[~np.isnan(flat_regidx)]).astype(int):
+        member_grid_ids = np.unique(flat_grididx[flat_regidx == region_id])
+        region_map[int(region_id)] = np.array(
+            [grid_to_position[grid_id] for grid_id in member_grid_ids if grid_id in grid_to_position],
+            dtype=int,
+        )
+    return len(region_map), region_map
+
+
+def _project_flux_to_native_region_space(flux_dataset, target_grid, jacobian_grid_coords):
+    """
+    Project land-cell fluxes onto the full native-region Jacobian space.
+    Missing native regions remain zero.
+    """
+    land_mask = target_grid['land'].values == 1 if 'land' in target_grid.variables else ~np.isnan(target_grid['grididx'].values)
+    flat_regidx = target_grid['regidx'].values[land_mask]
+    flat_grididx = target_grid['grididx'].values[land_mask].astype(int)
+    valid_region_ids = np.unique(flat_regidx[~np.isnan(flat_regidx)]).astype(int)
+    jacobian_grid_coords = np.asarray(jacobian_grid_coords).astype(int)
+    grid_to_position = {grid_id: pos for pos, grid_id in enumerate(_target_grid_indices(target_grid))}
+
+    if not set(valid_region_ids).issubset(set(jacobian_grid_coords)):
+        return None
+
+    flux_values = flux_dataset['NEE'].data
+    projected = np.zeros((flux_values.shape[0], len(jacobian_grid_coords)), dtype=float)
+    for region_id in valid_region_ids:
+        member_grid_ids = np.unique(flat_grididx[flat_regidx == region_id])
+        member_indices = [grid_to_position[grid_id] for grid_id in member_grid_ids if grid_id in grid_to_position]
+        if len(member_indices) == 0:
+            continue
+        jac_column = np.where(jacobian_grid_coords == region_id)[0]
+        if len(jac_column) == 0:
+            continue
+        projected[:, jac_column[0]] = np.mean(flux_values[:, member_indices], axis=1)
+
+    return xr.Dataset(
+        {'NEE': (['time', 'grid'], projected)},
+        coords={'time': flux_dataset['time'].data, 'grid': jacobian_grid_coords},
+    )
+
+
+def _match_flux_to_jacobian_grid(flux_dataset, jacobian, config, target_grid):
+    """
+    Adapt flux datasets to the Jacobian column space when regional aggregation is active.
+    """
+    if flux_dataset.sizes['grid'] == jacobian.sizes['grid']:
+        return flux_dataset
+
+    if not config.get('use_regional_aggregation', False):
+        raise ValueError(
+            f"Flux grid length {flux_dataset.sizes['grid']} does not match Jacobian grid length {jacobian.sizes['grid']}"
+        )
+
+    aggregation_method = config.get('flux_aggregation_method', 'mean')
+    native_projected = _project_flux_to_native_region_space(flux_dataset, target_grid, jacobian['grid'].data)
+    if native_projected is not None:
+        return native_projected
+
+    native_n_regions, native_region_map = _native_region_map_from_target_grid(target_grid)
+    flux_values = flux_dataset['NEE'].data
+    if native_n_regions == jacobian.sizes['grid']:
+        native_flux = aggregate_flux_to_regions(
+            flux_values,
+            native_region_map,
+            native_n_regions,
+            aggregation_method=aggregation_method,
+        )
+        return xr.Dataset(
+            {'NEE': (['time', 'grid'], native_flux)},
+            coords={'time': flux_dataset['time'].data, 'grid': np.arange(native_n_regions)},
+        )
+
+    custom_n_regions, custom_region_map, _ = get_regional_aggregation_config(config)
+    if custom_n_regions == jacobian.sizes['grid']:
+        custom_flux = aggregate_flux_to_regions(
+            flux_values,
+            custom_region_map,
+            custom_n_regions,
+            aggregation_method=aggregation_method,
+        )
+        return xr.Dataset(
+            {'NEE': (['time', 'grid'], custom_flux)},
+            coords={'time': flux_dataset['time'].data, 'grid': np.arange(custom_n_regions)},
+        )
+
+    raise ValueError(
+        f"Unable to align flux grid length {flux_dataset.sizes['grid']} with Jacobian grid length {jacobian.sizes['grid']}"
+    )
+
+
+def _build_simulated_observation_dataset(values, observation_template):
+    """
+    Create an observation-space dataset with dat_X and dat_C.
+    """
+    dataset = xr.Dataset(
+        {
+            'dat_X': (['station', 'obs_time'], values),
+        },
+        coords={
+            'station': observation_template['station'].data,
+            'obs_time': observation_template['obs_time'].data,
+        },
+    )
+    if 'pressure' in observation_template and 'temperature' in observation_template:
+        dataset['dat_C'] = mole_fraction_to_concentration(dataset['dat_X'], observation_template)
+    return dataset
+
+
+def _compute_model_observations(jacobian, flux_dataset):
+    """
+    Compute simulated observations from a 4D Jacobian and flux dataset.
+    """
+    H = jacobian['H'].data
+    flux = flux_dataset['NEE'].data
+    n_obs_time, n_station, n_lags, _ = H.shape
+    n_flux_time = flux.shape[0]
+    obs_to_flux_ratio = max(1, int(round(n_obs_time / n_flux_time))) if n_flux_time else 1
+
+    simulated = np.zeros((n_station, n_obs_time), dtype=float)
+    for obs_idx in range(n_obs_time):
+        for station_idx in range(n_station):
+            for lag_idx in range(n_lags):
+                flux_obs_idx = obs_idx - lag_idx
+                if flux_obs_idx < 0:
+                    continue
+                flux_time_idx = flux_obs_idx // obs_to_flux_ratio
+                if flux_time_idx >= n_flux_time:
+                    continue
+                simulated[station_idx, obs_idx] += np.sum(
+                    H[obs_idx, station_idx, lag_idx, :] * flux[flux_time_idx, :]
+                )
+    return simulated
+
+
+def _save_observation_products(config, grid):
+    """
+    Save observations.nc and true/prior/post simulated observations when inputs exist.
+    """
+    data_dir = _resolve_run_data_dir(config)
+    if not os.path.exists(os.path.join(data_dir, 'prior_flux.nc')):
+        return False
+
+    try:
+        jacobian_path = resolve_jacobian_path(config)
+    except Exception:
+        return False
+    if not os.path.exists(jacobian_path):
+        return False
+
+    try:
+        observation_template = ObsPreprocessor(config).load_observations().load()
+    except Exception:
+        return False
+
+    if 'obs_time' not in observation_template.dims or 'station' not in observation_template.dims:
+        return False
+
+    with xr.open_dataset(jacobian_path) as jacobian_source:
+        jacobian = jacobian_source.load()
+
+    obs_time = pd.to_datetime(observation_template['obs_time'].data)
+    jac_obs_time = pd.to_datetime(jacobian['obs_time'].data)
+    observation_template = observation_template.assign_coords(obs_time=obs_time)
+    jacobian = jacobian.assign_coords(obs_time=jac_obs_time)
+
+    aligned_observations = observation_template.reindex(
+        station=jacobian['station'].data,
+        obs_time=jacobian['obs_time'].data,
+    )
+    save(aligned_observations, 'observations', config)
+
+    target_grid = _resolve_target_lat_lon_grid(config, grid)
+    flux_paths = {
+        'prior_observations': os.path.join(data_dir, 'prior_flux.nc'),
+        'post_observations': os.path.join(data_dir, 'post_flux.nc')
+        if os.path.exists(os.path.join(data_dir, 'post_flux.nc'))
+        else os.path.join(data_dir, 'post_flux_combined.nc'),
+    }
+    if os.path.exists(os.path.join(data_dir, 'true_flux.nc')):
+        flux_paths['true_observations'] = os.path.join(data_dir, 'true_flux.nc')
+
+    try:
+        for output_name, flux_path in flux_paths.items():
+            if not os.path.exists(flux_path):
+                continue
+            with xr.open_dataset(flux_path) as flux_source:
+                flux_grid = _convert_dataset_to_target_grid(flux_source.load(), target_grid)
+            flux_grid = _match_flux_to_jacobian_grid(flux_grid, jacobian, config, target_grid)
+            simulated = _compute_model_observations(jacobian, flux_grid)
+            save(_build_simulated_observation_dataset(simulated, aligned_observations), output_name, config)
+    finally:
+        if target_grid is not grid:
+            target_grid.close()
+
+    return True
+
+
+def _covariance_outputs_exist(data_dir):
+    """
+    Check whether both prior and posterior covariance inputs are available.
+    """
+    required = [
+        'prior_error_cov_daily.nc',
+        'prior_error_cov_monthly.nc',
+        'post_error_cov_daily.nc',
+        'post_error_cov_monthly.nc',
+    ]
+    return all(os.path.exists(os.path.join(data_dir, filename)) for filename in required)
+
+
+def _sd_outputs_exist(data_dir):
+    """
+    Check whether both prior and posterior SD inputs are available.
+    """
+    required = [
+        'prior_error_sd_daily.nc',
+        'prior_error_sd_monthly.nc',
+        'post_error_sd_daily.nc',
+        'post_error_sd_monthly.nc',
+    ]
+    return all(os.path.exists(os.path.join(data_dir, filename)) for filename in required)
 
 
 # -----------------------------------------------------------------------------
@@ -333,26 +626,31 @@ def flux_sd_to_lat_lon(config, grid):
     """
     Output flux standard deviation output on latitude-longitude grid
     """
-    # Prior flux standard deviation
-    prior_error_sd_daily = xr.open_dataset(config['output_dir'] + 
-                                           f"{config['name']}/prior_error_sd_daily.nc")
-    prior_error_sd_monthly = xr.open_dataset(config['output_dir'] + 
-                                             f"{config['name']}/prior_error_sd_monthly.nc")
-    
-    prior_error_sd_daily_lat_lon = grid_to_lat_lon_coords(prior_error_sd_daily, grid)
-    prior_error_sd_monthly_lat_lon = grid_to_lat_lon_coords(prior_error_sd_monthly, grid)
+    data_dir = _resolve_run_data_dir(config)
+    target_grid = _resolve_target_lat_lon_grid(config, grid)
+
+    prior_error_sd_daily = xr.open_dataset(os.path.join(data_dir, 'prior_error_sd_daily.nc'))
+    prior_error_sd_monthly = xr.open_dataset(os.path.join(data_dir, 'prior_error_sd_monthly.nc'))
+
+    prior_error_sd_daily_lat_lon = _convert_flux_dataset_to_target_lat_lon(prior_error_sd_daily, target_grid)
+    prior_error_sd_monthly_lat_lon = _convert_flux_dataset_to_target_lat_lon(prior_error_sd_monthly, target_grid)
     save(prior_error_sd_daily_lat_lon, 'prior_error_sd_daily_lat_lon', config)
     save(prior_error_sd_monthly_lat_lon, 'prior_error_sd_monthly_lat_lon', config)
     # Posterior flux standard deviation
-    post_error_sd_daily = xr.open_dataset(config['output_dir'] + 
-                                           f"{config['name']}/post_error_sd_daily.nc")
-    post_error_sd_monthly = xr.open_dataset(config['output_dir'] + 
-                                             f"{config['name']}/post_error_sd_monthly.nc")
-    
-    post_error_sd_daily_lat_lon = grid_to_lat_lon_coords(post_error_sd_daily, grid)
-    post_error_sd_monthly_lat_lon = grid_to_lat_lon_coords(post_error_sd_monthly, grid)
+    post_error_sd_daily = xr.open_dataset(os.path.join(data_dir, 'post_error_sd_daily.nc'))
+    post_error_sd_monthly = xr.open_dataset(os.path.join(data_dir, 'post_error_sd_monthly.nc'))
+
+    post_error_sd_daily_lat_lon = _convert_flux_dataset_to_target_lat_lon(post_error_sd_daily, target_grid)
+    post_error_sd_monthly_lat_lon = _convert_flux_dataset_to_target_lat_lon(post_error_sd_monthly, target_grid)
     save(post_error_sd_daily_lat_lon, 'post_error_sd_daily_lat_lon', config)
     save(post_error_sd_monthly_lat_lon, 'post_error_sd_monthly_lat_lon', config)
+
+    prior_error_sd_daily.close()
+    prior_error_sd_monthly.close()
+    post_error_sd_daily.close()
+    post_error_sd_monthly.close()
+    if target_grid is not grid:
+        target_grid.close()
     
 def reg_coords(grid):
     """
@@ -1051,6 +1349,18 @@ def post_process(year, month, config):
     if use_cycling:
         # Cycling mode: skip steps that require error covariance files
         flux_to_lat_lon(config, grid)
+        if _save_observation_products(config, grid):
+            print('  Saved true/prior/post simulated observations')
+        else:
+            print('  Skipping simulated observation products (Jacobian or observation inputs unavailable)')
+        data_dir = _resolve_run_data_dir(config)
+        if _covariance_outputs_exist(data_dir) and not _sd_outputs_exist(data_dir):
+            calc_flux_sd(config)
+        if _sd_outputs_exist(data_dir):
+            flux_sd_to_lat_lon(config, grid)
+            print('  Saved prior/post flux SD lat-lon products')
+        else:
+            print('  Skipping flux SD lat-lon products (covariance/SD inputs unavailable)')
         # Output flux aggregated to regions
         flux_to_reg(config, grid)
         # Output flux aggregated over New Zealand

@@ -12,6 +12,15 @@ import xarray as xr
 from .base import ensure_plot_dir, have_run_outputs, run_output_path
 
 
+def _observation_series_var(*datasets):
+    """
+    Prefer concentration if all datasets provide it, otherwise fall back to mole fraction.
+    """
+    if all("dat_C" in ds.data_vars for ds in datasets):
+        return "dat_C", r"CO$_{2}$ Concentration [g m$^{-3}$]"
+    return "dat_X", r"CO$_{2}$ (ppm)"
+
+
 def plot_nz_timeseries(config, output_path=None):
     """
     Plot daily NZ prior and posterior flux with uncertainty bands.
@@ -158,6 +167,50 @@ def plot_observation_timeseries(config, output_path=None):
     post_obs.close()
 
 
+def plot_true_prior_post_concentration_timeseries(config, output_path=None):
+    """
+    Plot a multi-panel station timeseries for true, prior, and posterior simulations.
+    """
+    true_obs = xr.open_dataset(run_output_path(config, "true_observations.nc"))
+    prior_obs = xr.open_dataset(run_output_path(config, "prior_observations.nc"))
+    post_obs = xr.open_dataset(run_output_path(config, "post_observations.nc"))
+
+    stations = list(true_obs["station"].data)
+    fig, axes = plt.subplots(len(stations), 1, figsize=(14, 4 * len(stations)), sharex=True)
+    if len(stations) == 1:
+        axes = [axes]
+
+    var_name, ylabel = _observation_series_var(true_obs, prior_obs, post_obs)
+
+    for ax, station in zip(axes, stations):
+        time = true_obs["obs_time"].data
+        ax.plot(time, true_obs[var_name].sel(station=station).data, color="k", linewidth=1.2, label="True")
+        ax.plot(time, prior_obs[var_name].sel(station=station).data, color="r", linewidth=1.0, label="Prior")
+        ax.plot(time, post_obs[var_name].sel(station=station).data, color="b", linewidth=1.0, label="Posterior")
+        ax.axhline(y=0, color="darkgray", linewidth=0.8, linestyle="--")
+        ax.set_ylabel(ylabel)
+        ax.set_title(str(station))
+        ax.legend(loc="upper right", fontsize=7)
+
+    locator = mdates.AutoDateLocator()
+    axes[-1].xaxis.set_major_locator(locator)
+    axes[-1].xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+    axes[-1].set_xlabel("Time")
+    plt.tight_layout()
+
+    if output_path is None:
+        output_path = ensure_plot_dir(config, "00_common/timeseries/concentration_true_prior_post_timeseries.png")
+    else:
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    plt.savefig(output_path, bbox_inches="tight", dpi=600)
+    plt.close()
+
+    true_obs.close()
+    prior_obs.close()
+    post_obs.close()
+
+
 def plot_all_timeseries(config):
     """
     Generate common timeseries plots when inputs are available.
@@ -184,5 +237,14 @@ def plot_all_timeseries(config):
         plot_observation_timeseries(config)
     else:
         print("  Skipping observation timeseries (observation fit outputs unavailable)")
+
+    if have_run_outputs(config, [
+        "true_observations.nc",
+        "prior_observations.nc",
+        "post_observations.nc",
+    ]):
+        plot_true_prior_post_concentration_timeseries(config)
+    else:
+        print("  Skipping true/prior/post concentration timeseries (simulation outputs unavailable)")
 
     print("  Timeseries plots complete.")
