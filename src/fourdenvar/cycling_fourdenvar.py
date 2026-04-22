@@ -563,6 +563,7 @@ def save_prior_flux_for_post_process(config: Dict, output_dir: str) -> None:
     - true_flux.nc if biosynthType != 'None'
     """
     prior_flux_path = config.get('prior_flux')
+    true_flux_path = config.get('true_flux_path')
     output_prior_path = os.path.join(output_dir, 'prior_flux.nc')
     flux_scale = float(config.get('flux_scale', 1.0))
     common_attrs = {
@@ -572,10 +573,13 @@ def save_prior_flux_for_post_process(config: Dict, output_dir: str) -> None:
         'cycle_interval': -1 if config.get('cycle_interval') is None else int(config.get('cycle_interval')),
     }
 
-    if os.path.exists(prior_flux_path):
-        prior_ds = xr.open_dataset(prior_flux_path).copy()
+    if prior_flux_path and os.path.exists(prior_flux_path):
+        with xr.open_dataset(prior_flux_path) as source_prior_ds:
+            prior_ds = source_prior_ds.load()
         if 'NEE' in prior_ds.data_vars:
             prior_ds['NEE'] = prior_ds['NEE'] * flux_scale
+        if 'NEE_unc' in prior_ds.data_vars:
+            prior_ds['NEE_unc'] = prior_ds['NEE_unc'] * flux_scale
         prior_ds.attrs['flux_scale'] = flux_scale
         prior_ds.attrs['source_role'] = 'assimilation_prior'
         prior_ds.attrs.update(common_attrs)
