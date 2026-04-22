@@ -345,7 +345,7 @@ def _compute_model_observations(jacobian, flux_dataset):
     """
     Compute simulated observations from a 4D Jacobian and flux dataset.
     """
-    H = jacobian['H'].data
+    H = np.nan_to_num(jacobian['H'].data, nan=0.0)
     flux = flux_dataset['NEE'].data
     n_obs_time, n_station, n_lags, _ = H.shape
     n_flux_time = flux.shape[0]

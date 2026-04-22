@@ -6,6 +6,7 @@ import os
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+import numpy as np
 import seaborn as sns
 import xarray as xr
 
@@ -19,6 +20,29 @@ def _observation_series_var(*datasets):
     if all("dat_C" in ds.data_vars for ds in datasets):
         return "dat_C", r"CO$_{2}$ Concentration [g m$^{-3}$]"
     return "dat_X", r"CO$_{2}$ (ppm)"
+
+
+def _apply_dynamic_ylim(ax, *arrays):
+    """
+    Set readable y-limits from the finite data range, with a small margin.
+    """
+    finite = []
+    for arr in arrays:
+        arr = np.asarray(arr)
+        vals = arr[np.isfinite(arr)]
+        if vals.size:
+            finite.append(vals)
+    if not finite:
+        return
+
+    values = np.concatenate(finite)
+    vmin = float(values.min())
+    vmax = float(values.max())
+    if np.isclose(vmin, vmax):
+        pad = max(abs(vmin) * 0.1, 1e-6)
+    else:
+        pad = max((vmax - vmin) * 0.1, 1e-6)
+    ax.set_ylim(vmin - pad, vmax + pad)
 
 
 def plot_nz_timeseries(config, output_path=None):
@@ -136,10 +160,16 @@ def plot_observation_timeseries(config, output_path=None):
             label="Observations",
         )
 
+        _apply_dynamic_ylim(
+            plt.gca(),
+            prior_obs["dat_X"].sel(station=station).data,
+            post_obs["dat_X"].sel(station=station).data,
+            observations["dat_X"].sel(station=station).data,
+        )
+
         plt.axhline(y=0, color="darkgray", linewidth=2)
         plt.xlabel("Time")
         plt.ylabel(r"CO$_{2}$ (ppm)")
-        plt.ylim(-25, 50)
         plt.legend(loc="upper right")
         plt.title(f"{station}")
         plt.tight_layout()
@@ -184,13 +214,17 @@ def plot_true_prior_post_concentration_timeseries(config, output_path=None):
 
     for ax, station in zip(axes, stations):
         time = true_obs["obs_time"].data
-        ax.plot(time, true_obs[var_name].sel(station=station).data, color="k", linewidth=1.2, label="True")
-        ax.plot(time, prior_obs[var_name].sel(station=station).data, color="r", linewidth=1.0, label="Prior")
-        ax.plot(time, post_obs[var_name].sel(station=station).data, color="b", linewidth=1.0, label="Posterior")
+        true_values = true_obs[var_name].sel(station=station).data
+        prior_values = prior_obs[var_name].sel(station=station).data
+        post_values = post_obs[var_name].sel(station=station).data
+        ax.plot(time, true_values, color="k", linewidth=1.2, label="True")
+        ax.plot(time, prior_values, color="r", linewidth=1.0, label="Prior")
+        ax.plot(time, post_values, color="b", linewidth=1.0, label="Posterior")
         ax.axhline(y=0, color="darkgray", linewidth=0.8, linestyle="--")
         ax.set_ylabel(ylabel)
         ax.set_title(str(station))
         ax.legend(loc="upper right", fontsize=7)
+        _apply_dynamic_ylim(ax, true_values, prior_values, post_values)
 
     locator = mdates.AutoDateLocator()
     axes[-1].xaxis.set_major_locator(locator)

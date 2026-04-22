@@ -307,6 +307,60 @@ def test_regional_cycling_post_process_derives_observation_outputs_when_inputs_e
         shutil.rmtree(tmp_root)
 
 
+def test_regional_cycling_post_process_ignores_nan_jacobian_entries_in_observation_products():
+    tmp_root = Path.cwd() / "_codex_regional_obs_nan_runtime"
+    if tmp_root.exists():
+        shutil.rmtree(tmp_root)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+
+    try:
+        input_dir, _, run_dir, config, times = _make_regional_runtime(tmp_root, biosynth_type="TestBio")
+
+        jacobian_dir = input_dir / "jacobian"
+        jacobian_dir.mkdir(parents=True, exist_ok=True)
+        jacobian = xr.Dataset(
+            {
+                "H": (
+                    ["obs_time", "station", "time", "grid"],
+                    np.array(
+                        [
+                            [[[1.0, np.nan]], [[np.nan, 1.0]]],
+                            [[[1.0, np.nan]], [[np.nan, 1.0]]],
+                        ]
+                    ),
+                )
+            },
+            coords={
+                "obs_time": times,
+                "station": ["YC", "HXW"],
+                "time": [0],
+                "grid": np.arange(2),
+            },
+        )
+        jacobian.to_netcdf(jacobian_dir / "jacobian_test.nc")
+
+        synth_dir = input_dir / "observations" / "synthetic"
+        synth_dir.mkdir(parents=True, exist_ok=True)
+        xr.Dataset(
+            {
+                "dat_X": (["station", "obs_time"], np.array([[100.0, 101.0], [200.0, 201.0]])),
+                "pressure": (["station", "obs_time"], np.ones((2, 2)) * 101325.0),
+                "temperature": (["station", "obs_time"], np.ones((2, 2)) * 20.0),
+            },
+            coords={"station": ["YC", "HXW"], "obs_time": times},
+        ).to_netcdf(synth_dir / "synth_TestBio.nc")
+
+        post_process(2023, 8, config)
+
+        with xr.open_dataset(run_dir / "prior_observations.nc") as prior_obs:
+            np.testing.assert_allclose(
+                prior_obs["dat_X"].values,
+                np.array([[1.0, 2.0], [10.0, 20.0]]),
+            )
+    finally:
+        shutil.rmtree(tmp_root)
+
+
 def test_regional_cycling_post_process_derives_uncertainty_lat_lon_when_covariance_exists():
     tmp_root = Path.cwd() / "_codex_regional_unc_runtime"
     if tmp_root.exists():
