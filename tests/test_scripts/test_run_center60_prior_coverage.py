@@ -493,8 +493,8 @@ def test_prepare_and_run_prior_coverage_resolves_relative_paths_independent_of_c
         ]
 
         derived_config = yaml.safe_load(derived_config_path.read_text(encoding="utf-8"))
-        assert derived_config["input_dir"] == str(project_root / "input_dir")
-        assert derived_config["prior_flux"] == str(prior_path)
+        assert derived_config["input_dir"] == f"{project_root.joinpath('input_dir').as_posix()}/"
+        assert derived_config["prior_flux"] == prior_path.resolve().as_posix()
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 

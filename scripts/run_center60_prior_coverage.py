@@ -89,9 +89,17 @@ def build_priorcov_config(
     derived["region_map_file"] = region_map_file
     derived["n_regions"] = int(n_regions)
     if base_config_path is not None:
-        for key in ("workflow_dir", "input_dir", "output_dir", "prior_flux", "true_flux_path"):
+        for key in ("workflow_dir", "input_dir", "output_dir"):
             if key in derived and derived[key]:
-                derived[key] = str(resolve_config_path(str(derived[key]), base_config_path))
+                derived[key] = format_runtime_path(
+                    resolve_config_path(str(derived[key]), base_config_path),
+                    is_dir=True,
+                )
+        for key in ("prior_flux", "true_flux_path"):
+            if key in derived and derived[key]:
+                derived[key] = format_runtime_path(
+                    resolve_config_path(str(derived[key]), base_config_path)
+                )
     return derived
 
 
@@ -123,6 +131,13 @@ def resolve_config_path(path_value: Path | str, config_path: Path | str) -> Path
     if candidate.exists():
         return candidate
     return repo_root / path
+
+
+def format_runtime_path(path: Path | str, *, is_dir: bool = False) -> str:
+    formatted = Path(path).resolve().as_posix()
+    if is_dir:
+        return f"{formatted.rstrip('/')}/"
+    return formatted
 
 
 def build_output_paths(
