@@ -8,9 +8,11 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from fourdenvar.raw_observation_operator import (
+    aggregate_observation_covariance,
     apply_raw_observation_operator,
     build_region_shape_operator,
     build_time_aggregation_matrix,
+    compare_hx_paths,
 )
 
 
@@ -78,6 +80,29 @@ def test_build_time_aggregation_matrix_uses_last_aggregation_spacing_for_final_w
     )
 
     np.testing.assert_allclose(aggregation, expected)
+
+
+def test_build_time_aggregation_matrix_raises_for_empty_window():
+    obs_hours = np.array(
+        [
+            "2023-08-01T00:00:00",
+            "2023-08-01T01:00:00",
+            "2023-08-01T04:00:00",
+            "2023-08-01T05:00:00",
+        ],
+        dtype="datetime64[ns]",
+    )
+    agg_hours = np.array(
+        [
+            "2023-08-01T00:00:00",
+            "2023-08-01T02:00:00",
+            "2023-08-01T04:00:00",
+        ],
+        dtype="datetime64[ns]",
+    )
+
+    with pytest.raises(ValueError, match="No raw timestamps found"):
+        build_time_aggregation_matrix(obs_hours, agg_hours)
 
 
 def test_build_region_shape_operator_uses_abs_reference_flux_inside_each_region():
@@ -153,3 +178,45 @@ def test_apply_raw_observation_operator_aggregates_after_raw_concentration_calcu
     expected = aggregation.dot(raw_observation_operator.dot(x_raw))
 
     np.testing.assert_allclose(result, expected)
+
+
+def test_aggregate_observation_covariance_matches_a_r_a_transpose():
+    aggregation = np.array(
+        [
+            [1.0, 0.0, 1.0],
+            [0.0, 2.0, -1.0],
+        ]
+    )
+    raw_covariance = np.array(
+        [
+            [4.0, 1.0, 0.5],
+            [1.0, 9.0, -2.0],
+            [0.5, -2.0, 16.0],
+        ]
+    )
+
+    result = aggregate_observation_covariance(aggregation, raw_covariance)
+
+    expected = aggregation.dot(raw_covariance).dot(aggregation.T)
+
+    np.testing.assert_allclose(result, expected)
+
+
+def test_compare_hx_paths_reports_zero_difference_case():
+    compressed_hx = np.array([1.0, 2.0, 3.0])
+    raw_hx = np.array([1.0, 2.0, 3.0])
+
+    result = compare_hx_paths(compressed_hx, raw_hx)
+
+    np.testing.assert_allclose(result["difference"], np.zeros(3))
+    assert result["max_abs_diff"] == pytest.approx(0.0)
+    assert result["rmse"] == pytest.approx(0.0)
+    assert result["all_close"] is True
+
+
+def test_compare_hx_paths_raises_for_shape_mismatch():
+    compressed_hx = np.array([[1.0, 2.0], [3.0, 4.0]])
+    raw_hx = np.array([1.0, 2.0, 3.0, 4.0])
+
+    with pytest.raises(ValueError, match="matching shapes"):
+        compare_hx_paths(compressed_hx, raw_hx)

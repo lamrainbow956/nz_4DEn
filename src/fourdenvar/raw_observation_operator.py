@@ -16,8 +16,9 @@ def build_time_aggregation_matrix(raw_times, agg_times):
                 stop = start + np.timedelta64(3, "h")
 
         members = np.where((raw_times >= start) & (raw_times < stop))[0]
-        if members.size:
-            aggregation[row, members] = 1.0 / float(members.size)
+        if not members.size:
+            raise ValueError(f"No raw timestamps found for aggregation window [{start}, {stop})")
+        aggregation[row, members] = 1.0 / float(members.size)
 
     return aggregation
 
@@ -49,3 +50,27 @@ def apply_raw_observation_operator(x_prior_raw, z, shape_operator, h_raw, aggreg
     )
     y_hat_raw = np.asarray(h_raw, dtype=float).dot(x_raw)
     return np.asarray(aggregation, dtype=float).dot(y_hat_raw)
+
+
+def aggregate_observation_covariance(aggregation, raw_covariance):
+    aggregation = np.asarray(aggregation, dtype=float)
+    raw_covariance = np.asarray(raw_covariance, dtype=float)
+    return aggregation.dot(raw_covariance).dot(aggregation.T)
+
+
+def compare_hx_paths(compressed_hx, raw_hx, rtol=1e-10, atol=1e-12):
+    compressed_hx = np.asarray(compressed_hx, dtype=float)
+    raw_hx = np.asarray(raw_hx, dtype=float)
+
+    if compressed_hx.shape != raw_hx.shape:
+        raise ValueError(
+            f"Hx arrays must have matching shapes, got {compressed_hx.shape} and {raw_hx.shape}"
+        )
+
+    difference = compressed_hx - raw_hx
+    return {
+        "difference": difference,
+        "max_abs_diff": float(np.max(np.abs(difference))) if difference.size else 0.0,
+        "rmse": float(np.sqrt(np.mean(difference**2))) if difference.size else 0.0,
+        "all_close": bool(np.allclose(compressed_hx, raw_hx, rtol=rtol, atol=atol)),
+    }
