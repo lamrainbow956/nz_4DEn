@@ -1,12 +1,13 @@
 #!/usr/bin/env python
 
 import argparse
+import copy
 import json
-import os
 import sys
 from pathlib import Path
 
 import numpy as np
+import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +49,36 @@ def compare_hx_arrays(hx_raw, hx_cmp):
     else:
         summary["correlation"] = 1.0
     return summary
+
+
+def load_config(config_path):
+    with open(config_path, "r", encoding="utf-8") as handle:
+        config = yaml.safe_load(handle)
+    if not isinstance(config, dict):
+        raise ValueError(f"Config must be a mapping, got {type(config).__name__}")
+    return config
+
+
+def prepare_config(config):
+    from fourdenvar.cycling_fourdenvar import sync_window_length_with_jacobian
+    from utils.regional_aggregation import get_regional_aggregation_config
+
+    config = copy.deepcopy(config)
+    sync_window_length_with_jacobian(config)
+    if config.get("use_regional_aggregation", False):
+        n_regions, region_map, region_areas = get_regional_aggregation_config(config)
+        config["n_regions"] = n_regions
+        config["region_map"] = region_map
+        config["region_areas"] = region_areas
+    return config
+
+
+def resolve_cycle_hours(config, cycle_idx, n_time_steps):
+    window_length = int(config.get("window_length", 6))
+    cycle_interval = int(config.get("cycle_interval", 2))
+    start_step = (cycle_idx - 1) * cycle_interval + 1
+    end_step = min(start_step + window_length - 1, int(n_time_steps))
+    return list(range(start_step, end_step + 1))
 
 
 def main():
