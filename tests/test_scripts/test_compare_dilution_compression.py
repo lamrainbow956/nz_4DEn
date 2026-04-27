@@ -1,4 +1,5 @@
 import importlib
+import json
 import uuid
 from pathlib import Path
 from unittest.mock import mock_open, patch
@@ -10,6 +11,8 @@ import yaml
 
 from scripts.compare_dilution_compression import (
     apply_time_aggregation_blocks,
+    build_hx_dataset,
+    build_hx_payload,
     build_space_compressed_dilution,
     build_space_time_compressed_dilution,
     build_time_compressed_dilution,
@@ -20,6 +23,7 @@ from scripts.compare_dilution_compression import (
     prepare_config,
     resolve_cycle_hours,
     summarize_difference,
+    write_hx_outputs,
 )
 
 
@@ -299,44 +303,44 @@ def test_load_cycle_raw_dilution_rejects_missing_explicit_directory(monkeypatch)
         raise AssertionError("Expected missing explicit dilution_dir to raise FileNotFoundError")
 
 
-def test_build_space_compressed_dilution_uses_grid_weight_mean(monkeypatch):
-    import util_funcs
-
+def test_build_space_compressed_dilution_aggregates_by_regidx_and_ignores_nan_grididx():
     raw = xr.DataArray(
-        np.array([[[[[1.0, 2.0]], [[3.0, 4.0]]]]]),
+        np.array([[[[[1.0, 2.0, 3.0]]]]]),
         dims=("obs_time", "station", "time", "lat", "lon"),
         coords={
             "obs_time": [np.datetime64("2023-08-01T00:00:00")],
             "station": ["HXW"],
-            "time": [0, 1],
+            "time": [0],
             "lat": [0.0],
-            "lon": [0.0, 1.0],
-            "time_values": (("obs_time", "time"), np.array([["2023-08-01T00:00:00", "2023-08-01T01:00:00"]], dtype="datetime64[ns]")),
+            "lon": [0.0, 1.0, 2.0],
+            "time_values": (
+                ("obs_time", "time"),
+                np.array([["2023-08-01T00:00:00"]], dtype="datetime64[ns]"),
+            ),
         },
         name="dilution",
     )
     flux = xr.Dataset(
-        {"NEE": (("time", "lat", "lon"), np.array([[[10.0, 20.0]], [[30.0, 40.0]]]))},
+        {"NEE": (("time", "lat", "lon"), np.array([[[2.0, 4.0, 8.0]]]))},
         coords={
-            "time": pd.to_datetime(["2023-08-01T00:00:00", "2023-08-01T01:00:00"]),
+            "time": pd.to_datetime(["2023-08-01T00:00:00"]),
             "lat": [0.0],
-            "lon": [0.0, 1.0],
+            "lon": [0.0, 1.0, 2.0],
         },
     )
-    grid = xr.Dataset({"grididx": (("lat", "lon"), np.array([[0, 1]]))}, coords={"lat": [0.0], "lon": [0.0, 1.0]})
-
-    monkeypatch.setattr(util_funcs, "get_valid_grid_indices", lambda grid: np.array([0, 1]))
-    monkeypatch.setattr(
-        util_funcs,
-        "grid_weight_mean",
-        lambda dilution_data, flux_da, grid: np.array([np.sum(dilution_data), np.sum(flux_da)], dtype=float),
+    grid = xr.Dataset(
+        {
+            "grididx": (("lat", "lon"), np.array([[0.0, 1.0, np.nan]])),
+            "regidx": (("lat", "lon"), np.array([[0.0, 1.0, np.nan]])),
+            "land": (("lat", "lon"), np.array([[1, 1, 0]])),
+        },
+        coords={"lat": [0.0], "lon": [0.0, 1.0, 2.0]},
     )
 
-    out = build_space_compressed_dilution(raw, {}, grid, flux)
+    out = build_space_compressed_dilution(raw, {}, grid, flux, n_regions=3)
 
-    assert out.sizes["grid"] == 2
-    np.testing.assert_allclose(out.values[0, :, 0, 0], np.array([3.0, 30.0]))
-    np.testing.assert_allclose(out.values[0, :, 1, 0], np.array([7.0, 70.0]))
+    assert out.sizes["grid"] == 3
+    np.testing.assert_allclose(out.values[0, :, 0, 0], np.array([1.0, 2.0, 0.0]))
 
 
 def test_build_time_compressed_dilution_sums_3h_blocks():
@@ -355,6 +359,26 @@ def test_build_time_compressed_dilution_sums_3h_blocks():
     )
 
     out = build_time_compressed_dilution(raw, {"sub_daily_agg": "3h"})
+
+    np.testing.assert_allclose(out.values[0, 0, :, 0, 0], np.array([6.0, 15.0]))
+
+
+def test_build_time_compressed_dilution_accepts_uppercase_hour_suffix():
+    raw = xr.DataArray(
+        np.arange(1.0, 7.0).reshape(1, 1, 6, 1, 1),
+        dims=("obs_time", "station", "time", "lat", "lon"),
+        coords={
+            "obs_time": [np.datetime64("2023-08-01T00:00:00")],
+            "station": ["HXW"],
+            "time": np.arange(6),
+            "lat": [0.0],
+            "lon": [0.0],
+            "time_values": (("obs_time", "time"), np.array([pd.date_range("2023-08-01T00:00:00", periods=6, freq="1h").to_numpy(dtype="datetime64[ns]")])),
+        },
+        name="dilution",
+    )
+
+    out = build_time_compressed_dilution(raw, {"sub_daily_agg": "3H"})
 
     np.testing.assert_allclose(out.values[0, 0, :, 0, 0], np.array([6.0, 15.0]))
 
@@ -396,3 +420,73 @@ def test_build_space_time_compressed_dilution_sums_3h_blocks():
     out = build_space_time_compressed_dilution(space, {"sub_daily_agg": "3h"})
 
     np.testing.assert_allclose(out.values[0, 0, :, 0], np.array([6.0, 15.0]))
+
+
+def test_build_hx_payload_contains_all_required_paths():
+    hx = {
+        "raw": np.array([1.0, 2.0]),
+        "space": np.array([0.5, 1.5]),
+        "time": np.array([1.0, 1.0]),
+        "space_time": np.array([0.4, 1.4]),
+    }
+
+    payload = build_hx_payload(hx)
+
+    assert "hx" in payload
+    assert "comparisons" in payload
+    assert "raw_vs_space" in payload["comparisons"]
+    assert "raw_vs_space_time" in payload["comparisons"]
+    assert payload["hx"]["raw"] == [1.0, 2.0]
+
+
+def test_build_hx_dataset_uses_obs_time_and_station_axes():
+    hx = {
+        "raw": np.array([[1.0, 2.0], [3.0, 4.0]]),
+        "space": np.array([[0.5, 1.5], [2.5, 3.5]]),
+        "time": np.array([[0.8, 1.8], [2.8, 3.8]]),
+        "space_time": np.array([[0.4, 1.4], [2.4, 3.4]]),
+    }
+
+    dataset = build_hx_dataset(
+        hx,
+        obs_times=np.array(["2023-08-01T00:00:00", "2023-08-01T03:00:00"], dtype="datetime64[ns]"),
+        stations=np.array(["HXW", "YC"], dtype=object),
+    )
+
+    assert set(dataset.data_vars) >= {"hx_raw", "hx_space", "hx_time", "hx_space_time"}
+    assert dataset["hx_raw"].dims == ("obs_time", "station")
+    np.testing.assert_allclose(dataset["hx_space_time"].values, hx["space_time"])
+
+
+def test_write_hx_outputs_serializes_json_and_netcdf():
+    output_dir = Path(f"tests/test_scripts/_tmp_hx_outputs_{uuid.uuid4().hex}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "comparison.json"
+    nc_path = output_dir / "comparison.nc"
+
+    hx = {
+        "raw": np.array([[1.0, 2.0]]),
+        "space": np.array([[0.5, 1.5]]),
+        "time": np.array([[0.8, 1.8]]),
+        "space_time": np.array([[0.4, 1.4]]),
+    }
+    metadata = {"cycle": 1, "label": "demo"}
+    obs_times = np.array(["2023-08-01T00:00:00"], dtype="datetime64[ns]")
+    stations = np.array(["HXW", "YC"], dtype=object)
+
+    try:
+        write_hx_outputs(json_path, nc_path, metadata, hx, obs_times, stations)
+
+        saved_json = json.loads(json_path.read_text(encoding="utf-8"))
+        assert saved_json["cycle"] == 1
+        assert saved_json["hx"]["raw"] == [[1.0, 2.0]]
+
+        saved_nc = xr.open_dataset(nc_path)
+        try:
+            np.testing.assert_allclose(saved_nc["hx_time"].values, hx["time"])
+        finally:
+            saved_nc.close()
+    finally:
+        for path in [json_path, nc_path]:
+            path.unlink(missing_ok=True)
+        output_dir.rmdir()

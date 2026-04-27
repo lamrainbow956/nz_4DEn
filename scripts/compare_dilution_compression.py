@@ -17,7 +17,6 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-
 def summarize_difference(left, right):
     left = np.asarray(left, dtype=float)
     right = np.asarray(right, dtype=float)
@@ -129,11 +128,12 @@ def _stack_time_coords(time_coords):
 
 
 def _resample_obs_member(block, time_values, freq):
-    _validate_time_blocks(time_values, freq)
+    normalized_freq = str(freq).strip().lower()
+    _validate_time_blocks(time_values, normalized_freq)
     return (
         block.assign_coords(time=pd.DatetimeIndex(time_values))
         .sortby("time")
-        .resample(time=freq, origin=0)
+        .resample(time=normalized_freq, origin=0)
         .sum(dim="time")
     )
 
@@ -213,32 +213,82 @@ def load_cycle_raw_dilution(config, cycle_hours, dilution_dir):
     return _concat_obs_blocks(raw_members, raw_time_coords)
 
 
-def build_space_compressed_dilution(raw_dilution, config, grid, prior_flux_latlon):
-    from util_funcs import get_valid_grid_indices, grid_weight_mean
+def _native_region_ids(grid, n_regions=None):
+    regidx = np.asarray(grid["regidx"].values, dtype=float)
+    land = np.asarray(grid["land"].values, dtype=float) if "land" in grid else np.ones_like(regidx)
+    finite = np.isfinite(regidx) & (land == 1)
 
+    if n_regions is not None:
+        return np.arange(int(n_regions), dtype=int)
+
+    if not np.any(finite):
+        return np.array([], dtype=int)
+
+    return np.arange(int(np.nanmax(regidx[finite])) + 1, dtype=int)
+
+
+def _sum_weighted_cells_by_region(weighted_cells, grid, n_regions):
+    regidx = np.asarray(grid["regidx"].values, dtype=float).reshape(-1)
+    land = np.asarray(grid["land"].values, dtype=float).reshape(-1) if "land" in grid else np.ones_like(regidx)
+    flat_values = np.asarray(weighted_cells, dtype=float).reshape(-1)
+    numerators = np.zeros(int(n_regions), dtype=float)
+
+    valid_region = np.isfinite(regidx) & (land == 1)
+    valid_value = np.isfinite(flat_values)
+    region_ids = regidx[valid_region].astype(int)
+    weights = flat_values[valid_region & valid_value]
+    region_ids = regidx[valid_region & valid_value].astype(int)
+    if region_ids.size == 0:
+        return numerators
+
+    numerators += np.bincount(region_ids, weights=weights, minlength=int(n_regions))[: int(n_regions)]
+    return numerators
+
+
+def _mean_flux_by_region(flux_cells, grid, n_regions):
+    regidx = np.asarray(grid["regidx"].values, dtype=float).reshape(-1)
+    land = np.asarray(grid["land"].values, dtype=float).reshape(-1) if "land" in grid else np.ones_like(regidx)
+    flat_flux = np.asarray(flux_cells, dtype=float).reshape(-1)
+    means = np.zeros(int(n_regions), dtype=float)
+
+    valid = np.isfinite(regidx) & (land == 1) & np.isfinite(flat_flux)
+    if not np.any(valid):
+        return means
+
+    region_ids = regidx[valid].astype(int)
+    sums = np.bincount(region_ids, weights=flat_flux[valid], minlength=int(n_regions))[: int(n_regions)]
+    counts = np.bincount(region_ids, minlength=int(n_regions))[: int(n_regions)]
+    return np.divide(sums, counts, out=np.zeros_like(sums), where=counts > 0)
+
+
+def build_space_compressed_dilution(raw_dilution, config, grid, prior_flux_latlon, n_regions=None):
+    
     dilution = _as_data_array(raw_dilution).transpose("obs_time", "station", "time", "lat", "lon")
     flux = _as_flux_data_array(prior_flux_latlon)
     time_values = np.asarray(dilution.coords["time_values"].values, dtype="datetime64[ns]")
-    unique_grid_indices = get_valid_grid_indices(grid)
+    native_region_ids = _native_region_ids(grid, n_regions=n_regions)
 
     n_obs = dilution.sizes["obs_time"]
     n_station = dilution.sizes["station"]
     n_time = dilution.sizes["time"]
-    n_grid = len(unique_grid_indices)
-    weighted = np.zeros((n_obs, n_grid, n_time, n_station), dtype=float)
+    n_region = len(native_region_ids)
+    weighted = np.zeros((n_obs, n_region, n_time, n_station), dtype=float)
 
     for obs_idx in range(n_obs):
         for time_idx in range(n_time):
             flux_slice = flux.sel(time=pd.Timestamp(time_values[obs_idx, time_idx]))
-            flat_flux = np.asarray(flux_slice.values, dtype=float).reshape(-1)
+            mean_flux = _mean_flux_by_region(flux_slice.values, grid, n_region)
             for station_idx in range(n_station):
-                dilution_flat = (
-                    dilution.isel(obs_time=obs_idx, station=station_idx, time=time_idx).values.reshape(-1)
+                weighted_cells = (
+                    dilution.isel(obs_time=obs_idx, station=station_idx, time=time_idx).values
+                    * flux_slice.values
                 )
-                weighted[obs_idx, :, time_idx, station_idx] = grid_weight_mean(
-                    np.asarray(dilution_flat, dtype=float),
-                    flat_flux,
-                    grid,
+                numerator = _sum_weighted_cells_by_region(weighted_cells, grid, n_region)
+                weighted[obs_idx, :, time_idx, station_idx] = np.divide(
+                    numerator,
+                    mean_flux,
+                    out=np.zeros_like(numerator),
+                    where=mean_flux != 0.0,
                 )
 
     return xr.DataArray(
@@ -246,7 +296,7 @@ def build_space_compressed_dilution(raw_dilution, config, grid, prior_flux_latlo
         dims=("obs_time", "grid", "time", "station"),
         coords={
             "obs_time": dilution.coords["obs_time"].values,
-            "grid": np.arange(n_grid),
+            "grid": native_region_ids,
             "time": np.arange(n_time),
             "station": dilution.coords["station"].values,
             "time_values": (("obs_time", "time"), time_values),
@@ -299,10 +349,475 @@ def build_space_time_compressed_dilution(space_dilution, config):
     return _concat_obs_blocks(blocks, aggregated_time_coords)
 
 
+def _normalize_hx_inputs(hx):
+    required_paths = ("raw", "space", "time", "space_time")
+    missing = [name for name in required_paths if name not in hx]
+    if missing:
+        raise ValueError(f"Missing Hx paths: {missing}")
+
+    normalized = {name: np.asarray(hx[name], dtype=float) for name in required_paths}
+    reference_shape = normalized["raw"].shape
+    for name, values in normalized.items():
+        if values.shape != reference_shape:
+            raise ValueError(
+                f"All Hx arrays must have matching shapes, got raw={reference_shape} and "
+                f"{name}={values.shape}"
+            )
+    return normalized
+
+
+def build_hx_payload(hx):
+    normalized = _normalize_hx_inputs(hx)
+    return {
+        "hx": {name: values.tolist() for name, values in normalized.items()},
+        "comparisons": {
+            "raw_vs_space": compare_hx_arrays(normalized["raw"], normalized["space"]),
+            "raw_vs_time": compare_hx_arrays(normalized["raw"], normalized["time"]),
+            "raw_vs_space_time": compare_hx_arrays(normalized["raw"], normalized["space_time"]),
+            "space_vs_space_time": compare_hx_arrays(
+                normalized["space"], normalized["space_time"]
+            ),
+        },
+    }
+
+
+def build_hx_dataset(hx, obs_times, stations):
+    normalized = _normalize_hx_inputs(hx)
+    obs_times = np.asarray(obs_times, dtype="datetime64[ns]")
+    stations = np.asarray(stations)
+    expected_shape = (obs_times.size, stations.size)
+
+    dataset = xr.Dataset(
+        coords={
+            "obs_time": obs_times,
+            "station": stations,
+        }
+    )
+    for name, values in normalized.items():
+        values_2d = np.asarray(values, dtype=float)
+        if values_2d.shape != expected_shape:
+            raise ValueError(
+                f"Hx path '{name}' must have shape {expected_shape}, got {values_2d.shape}"
+            )
+        dataset[f"hx_{name}"] = xr.DataArray(
+            values_2d,
+            dims=("obs_time", "station"),
+            coords={"obs_time": obs_times, "station": stations},
+        )
+
+    dataset["hx_diff_raw_space"] = dataset["hx_raw"] - dataset["hx_space"]
+    dataset["hx_diff_raw_time"] = dataset["hx_raw"] - dataset["hx_time"]
+    dataset["hx_diff_raw_space_time"] = dataset["hx_raw"] - dataset["hx_space_time"]
+    dataset["hx_diff_space_space_time"] = dataset["hx_space"] - dataset["hx_space_time"]
+    return dataset
+
+
+def write_hx_outputs(json_path, nc_path, metadata, hx, obs_times, stations):
+    json_path = Path(json_path)
+    nc_path = Path(nc_path)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    nc_path.parent.mkdir(parents=True, exist_ok=True)
+
+    payload = dict(metadata)
+    payload.update(build_hx_payload(hx))
+    json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    dataset = build_hx_dataset(hx, obs_times=obs_times, stations=stations)
+    dataset.to_netcdf(nc_path)
+
+
+def _grid_path_from_config(config):
+    grid_file = config.get("prior_flux_grid_file", config.get("grid_file", "grid.nc"))
+    return Path(config["input_dir"]) / "grid" / grid_file
+
+
+def load_grid(config):
+    grid_path = _grid_path_from_config(config)
+    with xr.open_dataset(grid_path) as grid_ds:
+        return grid_ds.load()
+
+
+def load_prior_flux_grid(config, grid):
+    prior_flux_path = Path(config["prior_flux"])
+    with xr.open_dataset(prior_flux_path) as prior_ds:
+        prior_flux = _as_flux_data_array(prior_ds).load()
+
+    if "time" not in prior_flux.dims:
+        raise ValueError("Prior flux must contain a time dimension")
+
+    if {"lat", "lon"}.issubset(prior_flux.dims):
+        flux = prior_flux.transpose("time", "lat", "lon")
+        if (
+            flux.sizes.get("lat") != grid.sizes.get("lat")
+            or flux.sizes.get("lon") != grid.sizes.get("lon")
+            or not np.array_equal(flux["lat"].values, grid["lat"].values)
+            or not np.array_equal(flux["lon"].values, grid["lon"].values)
+        ):
+            flux = flux.interp(lat=grid["lat"], lon=grid["lon"], method="nearest")
+    elif "grid" in prior_flux.dims:
+        from util_funcs import get_valid_grid_indices
+
+        grid_indices = np.asarray(grid["grididx"].values, dtype=float)
+        unique_grid = np.asarray(get_valid_grid_indices(grid), dtype=int)
+        flux_grid = prior_flux.transpose("time", "grid")
+        if flux_grid.sizes["grid"] != unique_grid.size:
+            raise ValueError(
+                "Prior flux grid dimension does not match the native Jacobian grid size"
+            )
+        expanded = np.zeros((flux_grid.sizes["time"],) + grid_indices.shape, dtype=float)
+        for col, grid_idx in enumerate(unique_grid):
+            expanded[:, grid_indices == grid_idx] = flux_grid.isel(grid=col).values[:, None]
+        flux = xr.DataArray(
+            expanded,
+            dims=("time", "lat", "lon"),
+            coords={
+                "time": flux_grid["time"].values,
+                "lat": grid["lat"].values,
+                "lon": grid["lon"].values,
+            },
+            name="NEE",
+        )
+    else:
+        raise ValueError("Prior flux must be indexed either by (time, lat, lon) or (time, grid)")
+
+    return flux * float(config.get("flux_scale", 0.5))
+
+
+def _build_prior_time_lookup(prior_flux):
+    times = np.asarray(prior_flux["time"].values, dtype="datetime64[ns]")
+    return {time_value: idx for idx, time_value in enumerate(times)}
+
+
+def _build_native_flux_lookup(prior_flux_grid, grid, n_regions):
+    native_flux = np.zeros((prior_flux_grid.sizes["time"], int(n_regions)), dtype=float)
+    for time_idx in range(prior_flux_grid.sizes["time"]):
+        native_flux[time_idx, :] = _mean_flux_by_region(
+            prior_flux_grid.isel(time=time_idx).values,
+            grid,
+            int(n_regions),
+        )
+    return xr.DataArray(
+        native_flux,
+        dims=("time", "grid"),
+        coords={
+            "time": prior_flux_grid["time"].values,
+            "grid": np.arange(int(n_regions)),
+        },
+        name="prior_native",
+    )
+
+
+def _get_state_start_times_for_obs(obs_time, config):
+    from fourdenvar.cycling_fourdenvar import get_cycle_timestep_hours, get_cycle_window_length
+
+    timestep_hours = get_cycle_timestep_hours(config)
+    lag_bins = get_cycle_window_length(config)
+    backward_periods = int(config.get("backward_periods", lag_bins * timestep_hours))
+    start_time = np.datetime64(obs_time, "ns") - np.timedelta64(backward_periods, "h")
+    return np.array(
+        [start_time + np.timedelta64(idx * timestep_hours, "h") for idx in range(lag_bins)],
+        dtype="datetime64[ns]",
+    )
+
+
+def _state_time_lookup(x_prior_native):
+    return {
+        np.datetime64(state_time, "ns"): idx
+        for idx, state_time in enumerate(np.asarray(x_prior_native.time_coords, dtype="datetime64[ns]"))
+    }
+
+
+def _interval_mean_prior_flux(prior_flux_grid, prior_time_lookup, start_time, stop_time):
+    prior_times = np.array(list(prior_time_lookup.keys()), dtype="datetime64[ns]")
+    members = prior_times[(prior_times >= start_time) & (prior_times < stop_time)]
+    if members.size == 0:
+        raise ValueError(f"No prior flux data found for interval [{start_time}, {stop_time})")
+    member_indices = [prior_time_lookup[np.datetime64(member, "ns")] for member in members]
+    return np.nanmean(prior_flux_grid.isel(time=member_indices).values, axis=0)
+
+
+def build_raw_native_h_full(raw_dilution, prior_flux_grid, x_prior_native, config, grid):
+    dilution = _as_data_array(raw_dilution).transpose("obs_time", "station", "time", "lat", "lon")
+    time_values = np.asarray(dilution.coords["time_values"].values, dtype="datetime64[ns]")
+    obs_times = np.asarray(dilution.coords["obs_time"].values, dtype="datetime64[ns]")
+    prior_lookup = _build_prior_time_lookup(prior_flux_grid)
+    state_lookup = _state_time_lookup(x_prior_native)
+    lag_bins = len(_get_state_start_times_for_obs(obs_times[0], config))
+    n_grid = x_prior_native.flux.shape[1]
+    h_full = np.zeros((dilution.sizes["obs_time"], dilution.sizes["station"], lag_bins, n_grid), dtype=float)
+    from fourdenvar.cycling_fourdenvar import get_cycle_timestep_hours
+
+    timestep_hours = get_cycle_timestep_hours(config)
+
+    for obs_idx, obs_time in enumerate(obs_times):
+        state_starts = _get_state_start_times_for_obs(obs_time, config)
+        hourly_times = time_values[obs_idx]
+        for lag_idx, state_time in enumerate(state_starts):
+            state_col = state_lookup.get(np.datetime64(state_time, "ns"))
+            if state_col is None:
+                continue
+            state_flux = np.asarray(x_prior_native.flux[state_col], dtype=float)
+            state_end = state_time + np.timedelta64(timestep_hours, "h")
+            members = np.where((hourly_times >= state_time) & (hourly_times < state_end))[0]
+            if members.size == 0:
+                continue
+            for station_idx in range(dilution.sizes["station"]):
+                numerator = np.zeros(n_grid, dtype=float)
+                for member_idx in members:
+                    prior_idx = prior_lookup.get(np.datetime64(hourly_times[member_idx], "ns"))
+                    if prior_idx is None:
+                        raise ValueError(f"Missing prior flux timestamp {hourly_times[member_idx]}")
+                    weighted = (
+                        dilution.isel(obs_time=obs_idx, station=station_idx, time=member_idx).values
+                        * prior_flux_grid.isel(time=prior_idx).values
+                    )
+                    numerator += _sum_weighted_cells_by_region(weighted, grid, n_grid)
+                h_full[obs_idx, station_idx, lag_idx, :] = np.divide(
+                    numerator,
+                    state_flux,
+                    out=np.zeros_like(numerator),
+                    where=state_flux != 0.0,
+                )
+    return h_full
+
+
+def build_time_native_h_full(time_dilution, prior_flux_grid, x_prior_native, config, grid):
+    dilution = _as_data_array(time_dilution).transpose("obs_time", "station", "time", "lat", "lon")
+    time_values = np.asarray(dilution.coords["time_values"].values, dtype="datetime64[ns]")
+    state_lookup = _state_time_lookup(x_prior_native)
+    prior_lookup = _build_prior_time_lookup(prior_flux_grid)
+    n_grid = x_prior_native.flux.shape[1]
+    h_full = np.zeros(
+        (dilution.sizes["obs_time"], dilution.sizes["station"], dilution.sizes["time"], n_grid),
+        dtype=float,
+    )
+    from fourdenvar.cycling_fourdenvar import get_cycle_timestep_hours
+
+    timestep_hours = get_cycle_timestep_hours(config)
+
+    for obs_idx in range(dilution.sizes["obs_time"]):
+        for time_idx, state_time in enumerate(time_values[obs_idx]):
+            state_col = state_lookup.get(np.datetime64(state_time, "ns"))
+            if state_col is None:
+                continue
+            state_flux = np.asarray(x_prior_native.flux[state_col], dtype=float)
+            state_end = np.datetime64(state_time, "ns") + np.timedelta64(timestep_hours, "h")
+            interval_flux = _interval_mean_prior_flux(
+                prior_flux_grid,
+                prior_lookup,
+                np.datetime64(state_time, "ns"),
+                state_end,
+            )
+            for station_idx in range(dilution.sizes["station"]):
+                weighted = dilution.isel(obs_time=obs_idx, station=station_idx, time=time_idx).values * interval_flux
+                numerator = _sum_weighted_cells_by_region(weighted, grid, n_grid)
+                h_full[obs_idx, station_idx, time_idx, :] = np.divide(
+                    numerator,
+                    state_flux,
+                    out=np.zeros_like(numerator),
+                    where=state_flux != 0.0,
+                )
+    return h_full
+
+
+def build_space_native_h_full(space_dilution, prior_native_hourly, x_prior_native, config):
+    dilution = _as_data_array(space_dilution).transpose("obs_time", "grid", "time", "station")
+    time_values = np.asarray(dilution.coords["time_values"].values, dtype="datetime64[ns]")
+    obs_times = np.asarray(dilution.coords["obs_time"].values, dtype="datetime64[ns]")
+    state_lookup = _state_time_lookup(x_prior_native)
+    prior_lookup = _build_prior_time_lookup(prior_native_hourly)
+    lag_bins = len(_get_state_start_times_for_obs(obs_times[0], config))
+    n_grid = x_prior_native.flux.shape[1]
+    h_full = np.zeros((dilution.sizes["obs_time"], dilution.sizes["station"], lag_bins, n_grid), dtype=float)
+    from fourdenvar.cycling_fourdenvar import get_cycle_timestep_hours
+
+    timestep_hours = get_cycle_timestep_hours(config)
+
+    for obs_idx, obs_time in enumerate(obs_times):
+        state_starts = _get_state_start_times_for_obs(obs_time, config)
+        hourly_times = time_values[obs_idx]
+        for lag_idx, state_time in enumerate(state_starts):
+            state_col = state_lookup.get(np.datetime64(state_time, "ns"))
+            if state_col is None:
+                continue
+            state_flux = np.asarray(x_prior_native.flux[state_col], dtype=float)
+            state_end = state_time + np.timedelta64(timestep_hours, "h")
+            members = np.where((hourly_times >= state_time) & (hourly_times < state_end))[0]
+            if members.size == 0:
+                continue
+            for station_idx in range(dilution.sizes["station"]):
+                numerator = np.zeros(n_grid, dtype=float)
+                for member_idx in members:
+                    prior_idx = prior_lookup.get(np.datetime64(hourly_times[member_idx], "ns"))
+                    if prior_idx is None:
+                        raise ValueError(f"Missing native prior flux timestamp {hourly_times[member_idx]}")
+                    numerator += (
+                        dilution.isel(obs_time=obs_idx, grid=slice(None), time=member_idx, station=station_idx).values
+                        * prior_native_hourly.isel(time=prior_idx).values
+                    )
+                h_full[obs_idx, station_idx, lag_idx, :] = np.divide(
+                    numerator,
+                    state_flux,
+                    out=np.zeros_like(numerator),
+                    where=state_flux != 0.0,
+                )
+    return h_full
+
+
+def build_space_time_native_h_full(space_time_dilution):
+    dilution = _as_data_array(space_time_dilution).transpose("obs_time", "grid", "time", "station")
+    return dilution.transpose("obs_time", "station", "time", "grid").values
+
+
+def _embed_local_h_full(local_h_full, cycle_hours):
+    full_h = np.zeros(
+        (max(cycle_hours), local_h_full.shape[1], local_h_full.shape[2], local_h_full.shape[3]),
+        dtype=float,
+    )
+    for obs_idx, cycle_hour in enumerate(cycle_hours):
+        full_h[cycle_hour - 1, :, :, :] = local_h_full[obs_idx]
+    return full_h
+
+
+def _project_cycle_operator_to_state(H_cycle_native, cycle_hours, config, x_prior, x_prior_native):
+    from fourdenvar.cycling_fourdenvar import (
+        aggregate_jacobian_for_cycle,
+        build_region_shape_operator_for_cycle,
+    )
+
+    native_size = x_prior_native.to_flat().size
+    state_size = x_prior.to_flat().size
+    if native_size == state_size:
+        return H_cycle_native
+
+    if config.get("use_raw_observation_operator", False):
+        shape_operator = build_region_shape_operator_for_cycle(cycle_hours, config)
+        return H_cycle_native @ shape_operator
+
+    return aggregate_jacobian_for_cycle(H_cycle_native, config)
+
+
+def compute_hx_paths(
+    raw_dilution,
+    space_dilution,
+    time_dilution,
+    space_time_dilution,
+    prior_flux_grid,
+    grid,
+    cycle_hours,
+    x_prior,
+    x_prior_native,
+    config,
+):
+    from fourdenvar.cycling_fourdenvar import extract_native_jacobian_for_cycle
+
+    n_regions = x_prior_native.flux.shape[1]
+    prior_native_hourly = _build_native_flux_lookup(prior_flux_grid, grid, n_regions)
+    local_h_full = {
+        "raw": build_raw_native_h_full(raw_dilution, prior_flux_grid, x_prior_native, config, grid),
+        "space": build_space_native_h_full(space_dilution, prior_native_hourly, x_prior_native, config),
+        "time": build_time_native_h_full(time_dilution, prior_flux_grid, x_prior_native, config, grid),
+        "space_time": build_space_time_native_h_full(space_time_dilution),
+    }
+
+    hx = {}
+    obs_shape = (
+        len(cycle_hours),
+        _as_data_array(raw_dilution).sizes["station"],
+    )
+    for name, local_values in local_h_full.items():
+        h_full = _embed_local_h_full(local_values, cycle_hours)
+        h_cycle_native = extract_native_jacobian_for_cycle(h_full, cycle_hours, config)
+        h_cycle = _project_cycle_operator_to_state(
+            h_cycle_native,
+            cycle_hours,
+            config,
+            x_prior=x_prior,
+            x_prior_native=x_prior_native,
+        )
+        hx[name] = (h_cycle @ x_prior.to_flat()).reshape(obs_shape)
+    return hx
+
+
+def _comparison_label(config):
+    name = str(config.get("name", "comparison")).lower()
+    tokens = [token for token in name.split("_") if token]
+    label_tokens = []
+    if "s500" in tokens:
+        label_tokens.append("s500")
+    if "b4" in tokens:
+        label_tokens.append("b4")
+    if "priorcov" in tokens:
+        label_tokens.append("priorcov")
+    if not label_tokens:
+        label_tokens = [tokens[-1]] if tokens else ["comparison"]
+    return "_".join(label_tokens)
+
+
+def _default_output_paths(config, cycle_idx):
+    output_root = Path(config.get("output_dir", REPO_ROOT / "results"))
+    stem = f"dilution_comparison_cycle{cycle_idx:03d}_{_comparison_label(config)}"
+    return output_root / f"{stem}.json", output_root / f"{stem}.nc"
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", required=False)
-    parser.parse_args()
+    from fourdenvar.cycling_fourdenvar import build_cycle_prior, build_cycle_prior_native
+
+    parser = argparse.ArgumentParser(description="Compare dilution compression effects on Hx.")
+    parser.add_argument("--config", required=True, help="Path to the YAML config.")
+    parser.add_argument("--cycle", type=int, default=1, help="1-based cycle index to inspect.")
+    parser.add_argument("--dilution-dir", help="Optional override for the raw dilution directory.")
+    parser.add_argument("--output-json", help="Optional JSON output path override.")
+    parser.add_argument("--output-nc", help="Optional NetCDF output path override.")
+    args = parser.parse_args()
+
+    config = prepare_config(load_config(args.config))
+    n_time_steps = int(config.get("window_length", 1)) + max(0, args.cycle - 1) * int(
+        config.get("cycle_interval", 1)
+    )
+    cycle_hours = resolve_cycle_hours(config, cycle_idx=args.cycle, n_time_steps=n_time_steps)
+
+    grid = load_grid(config)
+    raw_dilution = load_cycle_raw_dilution(config, cycle_hours, args.dilution_dir)
+    prior_flux_grid = load_prior_flux_grid(config, grid)
+    space_dilution = build_space_compressed_dilution(raw_dilution, config, grid, prior_flux_grid)
+    time_dilution = build_time_compressed_dilution(raw_dilution, config)
+    space_time_dilution = build_space_time_compressed_dilution(space_dilution, config)
+
+    x_prior_native = build_cycle_prior_native(cycle_hours, config)
+    x_prior = build_cycle_prior(cycle_hours, config)
+    hx = compute_hx_paths(
+        raw_dilution=raw_dilution,
+        space_dilution=space_dilution,
+        time_dilution=time_dilution,
+        space_time_dilution=space_time_dilution,
+        prior_flux_grid=prior_flux_grid,
+        grid=grid,
+        cycle_hours=cycle_hours,
+        x_prior=x_prior,
+        x_prior_native=x_prior_native,
+        config=config,
+    )
+
+    default_json_path, default_nc_path = _default_output_paths(config, args.cycle)
+    json_path = Path(args.output_json) if args.output_json else default_json_path
+    nc_path = Path(args.output_nc) if args.output_nc else default_nc_path
+
+    obs_times = np.asarray(_as_data_array(raw_dilution).coords["obs_time"].values, dtype="datetime64[ns]")
+    stations = np.asarray(_as_data_array(raw_dilution).coords["station"].values)
+    metadata = {
+        "config_path": str(Path(args.config).resolve()),
+        "cycle": int(args.cycle),
+        "cycle_hours": [int(hour) for hour in cycle_hours],
+        "stations": [str(station) for station in stations.tolist()],
+        "state_times": [str(pd.Timestamp(value)) for value in x_prior.time_coords],
+        "json_path": str(json_path.resolve()),
+        "nc_path": str(nc_path.resolve()),
+    }
+    write_hx_outputs(json_path, nc_path, metadata, hx, obs_times, stations)
+
+    print(json_path.resolve())
+    print(nc_path.resolve())
 
 
 if __name__ == "__main__":
