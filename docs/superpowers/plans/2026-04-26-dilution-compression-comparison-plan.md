@@ -280,7 +280,7 @@ def test_apply_time_aggregation_blocks_averages_members():
 
     out = apply_time_aggregation_blocks(values, groups)
 
-    np.testing.assert_allclose(out, np.array([[2.0, 6.0]]))
+    np.testing.assert_allclose(out, np.array([[4.0, 12.0]]))
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -300,14 +300,14 @@ Add helpers that keep the compression logic explicit:
 ```python
 def flatten_station_obs_axis(arr):
     arr = np.asarray(arr, dtype=float)
-    return arr.transpose(2, 1, 0).reshape(arr.shape[2] * arr.shape[0], arr.shape[1])
+    return arr.transpose(0, 2, 1).reshape(arr.shape[0] * arr.shape[2], arr.shape[1])
 
 
 def apply_time_aggregation_blocks(values, groups):
     values = np.asarray(values, dtype=float)
     reduced = np.zeros((values.shape[0], len(groups)), dtype=float)
     for idx, members in enumerate(groups):
-        reduced[:, idx] = np.mean(values[:, members], axis=1)
+        reduced[:, idx] = np.sum(values[:, members], axis=1)
     return reduced
 ```
 
@@ -338,7 +338,7 @@ These production-facing helpers must reuse:
 
 - dilution file selection semantics from `construct_jacobian.py`
 - `grid_weight_mean(...)` for space compression
-- the same `sub_daily_agg` grouping semantics used in the existing Jacobian path
+- the same cycle-local `sortby(...).resample(...).sum()` temporal compression step used in the existing Jacobian path
 
 - [ ] **Step 4: Run tests to verify they pass**
 
