@@ -403,6 +403,32 @@ def test_build_time_compressed_dilution_keeps_partial_edge_bin():
     np.testing.assert_allclose(out.values[0, 0, :, 0, 0], np.array([6.0, 9.0]))
 
 
+def test_build_time_compressed_dilution_preserves_empty_middle_bucket():
+    raw = xr.DataArray(
+        np.array([1.0, 2.0, 3.0]).reshape(1, 1, 3, 1, 1),
+        dims=("obs_time", "station", "time", "lat", "lon"),
+        coords={
+            "obs_time": [np.datetime64("2023-08-01T00:00:00")],
+            "station": ["HXW"],
+            "time": np.arange(3),
+            "lat": [0.0],
+            "lon": [0.0],
+            "time_values": (
+                ("obs_time", "time"),
+                np.array([np.array(["2023-08-01T00:00:00", "2023-08-01T01:00:00", "2023-08-01T06:00:00"], dtype="datetime64[ns]")]),
+            ),
+        },
+        name="dilution",
+    )
+
+    out = build_time_compressed_dilution(raw, {"sub_daily_agg": "3h"})
+
+    assert out.sizes["time"] == 3
+    np.testing.assert_allclose(out.values[0, 0, 0, 0, 0], 3.0)
+    assert np.isnan(out.values[0, 0, 1, 0, 0])
+    np.testing.assert_allclose(out.values[0, 0, 2, 0, 0], 3.0)
+
+
 def test_build_space_time_compressed_dilution_sums_3h_blocks():
     space = xr.DataArray(
         np.arange(1.0, 7.0).reshape(1, 1, 6, 1),

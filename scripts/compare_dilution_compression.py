@@ -17,6 +17,8 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from fourdenvar.late_temporal_aggregation import aggregate_hourly_obs_to_cycle_space
+
 def summarize_difference(left, right):
     left = np.asarray(left, dtype=float)
     right = np.asarray(right, dtype=float)
@@ -94,6 +96,26 @@ def apply_time_aggregation_blocks(values, groups):
     if values.ndim != 2:
         raise ValueError(f"Expected 2D array (n_series, n_time), got shape {values.shape}")
 
+    if not groups:
+        return np.zeros((values.shape[0], 0), dtype=float)
+
+    group_sizes = {len(group) for group in groups}
+    flattened_members = [member for group in groups for member in group]
+    is_regular_partition = (
+        len(group_sizes) == 1
+        and group_sizes != {0}
+        and flattened_members == list(range(values.shape[1]))
+        and all(group == list(range(group[0], group[0] + len(group))) for group in groups)
+    )
+    if is_regular_partition:
+        aggregated = aggregate_hourly_obs_to_cycle_space(
+            hourly_obs=values.T,
+            obs_hours=[member + 1 for member in flattened_members],
+            sub_daily_agg=f"{next(iter(group_sizes))}h",
+            reduction="sum",
+        )
+        return aggregated.T
+
     reduced = np.zeros((values.shape[0], len(groups)), dtype=float)
     for idx, members in enumerate(groups):
         if len(members) == 0:
@@ -130,12 +152,35 @@ def _stack_time_coords(time_coords):
 def _resample_obs_member(block, time_values, freq):
     normalized_freq = str(freq).strip().lower()
     _validate_time_blocks(time_values, normalized_freq)
-    return (
-        block.assign_coords(time=pd.DatetimeIndex(time_values))
-        .sortby("time")
-        .resample(time=normalized_freq, origin=0)
-        .sum(dim="time")
+    datetime_index = pd.DatetimeIndex(time_values)
+    order = np.argsort(datetime_index.view("int64"))
+    datetime_index = datetime_index[order]
+    block = block.isel(time=order)
+    series_dims = [dim for dim in block.dims if dim != "time"]
+    transposed = block.transpose("time", *series_dims)
+    hourly_obs = transposed.values.reshape(transposed.sizes["time"], -1)
+    obs_hours = datetime_index.to_numpy(dtype="datetime64[h]").astype(np.int64) + 1
+    aggregated = aggregate_hourly_obs_to_cycle_space(
+        hourly_obs=hourly_obs,
+        obs_hours=obs_hours,
+        sub_daily_agg=normalized_freq,
+        reduction="sum",
     )
+    bucket_times = pd.DatetimeIndex(datetime_index.floor(normalized_freq)).drop_duplicates()
+    full_bucket_times = pd.date_range(
+        start=bucket_times[0],
+        end=bucket_times[-1],
+        freq=normalized_freq,
+    )
+    reshaped = aggregated.reshape((aggregated.shape[0],) + tuple(transposed.sizes[dim] for dim in series_dims))
+    reduced = xr.DataArray(
+        reshaped,
+        dims=("time", *series_dims),
+        coords={"time": bucket_times.to_numpy(dtype="datetime64[ns]"), **{dim: transposed.coords[dim].values for dim in series_dims}},
+        name=getattr(block, "name", None),
+    )
+    reduced = reduced.reindex(time=full_bucket_times.to_numpy(dtype="datetime64[ns]"))
+    return reduced.transpose(*block.dims)
 
 
 def _concat_obs_blocks(blocks, time_coords):
@@ -145,13 +190,6 @@ def _concat_obs_blocks(blocks, time_coords):
         obs_time=obs_coords,
         time_values=(("obs_time", "time"), _stack_time_coords(time_coords)),
     )
-
-
-def _parse_aggregation_hours(freq):
-    freq_str = str(freq).strip().lower()
-    if freq_str.endswith("h"):
-        freq_str = freq_str[:-1]
-    return int(float(freq_str))
 
 
 def _validate_time_blocks(time_values, freq):
