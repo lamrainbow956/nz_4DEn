@@ -426,6 +426,79 @@ def write_hx_outputs(json_path, nc_path, metadata, hx, obs_times, stations):
     dataset.to_netcdf(nc_path)
 
 
+def write_hx_plot(png_path, hx, cycle_hours, stations):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    normalized = _normalize_hx_inputs(hx)
+    cycle_hours = np.asarray(cycle_hours, dtype=int)
+    stations = np.asarray(stations, dtype=object)
+    expected_shape = (cycle_hours.size, stations.size)
+
+    for name, values in normalized.items():
+        if values.shape != expected_shape:
+            raise ValueError(
+                f"Hx path '{name}' must have shape {expected_shape}, got {values.shape}"
+            )
+
+    required_stations = ["HXW", "YC"]
+    selected_indices = []
+    for station_name in required_stations:
+        matches = np.where(stations == station_name)[0]
+        if matches.size == 0:
+            raise ValueError(
+                f"write_hx_plot requires stations {required_stations}, got {stations.tolist()}"
+            )
+        selected_indices.append(int(matches[0]))
+
+    labels = {
+        "raw": "Hx_raw",
+        "space": "Hx_space",
+        "time": "Hx_time",
+        "space_time": "Hx_space_time",
+    }
+    styles = {
+        "raw": {"color": "black", "marker": "o"},
+        "space": {"color": "tab:blue", "marker": "s"},
+        "time": {"color": "tab:orange", "marker": "^"},
+        "space_time": {"color": "tab:red", "marker": "D"},
+    }
+
+    png_path = Path(png_path)
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(
+        len(selected_indices),
+        1,
+        figsize=(10, 3.8 * len(selected_indices)),
+        sharex=True,
+        sharey=True,
+    )
+    axes = np.atleast_1d(axes)
+
+    for ax, station_idx in zip(axes, selected_indices):
+        for name in ("raw", "space", "time", "space_time"):
+            ax.plot(
+                cycle_hours,
+                normalized[name][:, station_idx],
+                linewidth=1.8,
+                markersize=5,
+                label=labels[name],
+                **styles[name],
+            )
+        ax.set_title(str(stations[station_idx]))
+        ax.set_ylabel("Hx")
+        ax.grid(True, alpha=0.3)
+
+    axes[-1].set_xlabel("Cycle hour")
+    axes[-1].set_xticks(cycle_hours)
+    axes[0].legend(loc="best", ncol=2)
+    fig.tight_layout()
+    fig.savefig(png_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
 def _grid_path_from_config(config):
     grid_file = config.get("prior_flux_grid_file", config.get("grid_file", "grid.nc"))
     return Path(config["input_dir"]) / "grid" / grid_file
@@ -757,7 +830,11 @@ def _comparison_label(config):
 def _default_output_paths(config, cycle_idx):
     output_root = Path(config.get("output_dir", REPO_ROOT / "results"))
     stem = f"dilution_comparison_cycle{cycle_idx:03d}_{_comparison_label(config)}"
-    return output_root / f"{stem}.json", output_root / f"{stem}.nc"
+    return (
+        output_root / f"{stem}.json",
+        output_root / f"{stem}.nc",
+        output_root / f"{stem}.png",
+    )
 
 
 def main():
@@ -769,6 +846,7 @@ def main():
     parser.add_argument("--dilution-dir", help="Optional override for the raw dilution directory.")
     parser.add_argument("--output-json", help="Optional JSON output path override.")
     parser.add_argument("--output-nc", help="Optional NetCDF output path override.")
+    parser.add_argument("--output-png", help="Optional PNG output path override.")
     args = parser.parse_args()
 
     config = prepare_config(load_config(args.config))
@@ -799,9 +877,12 @@ def main():
         config=config,
     )
 
-    default_json_path, default_nc_path = _default_output_paths(config, args.cycle)
+    default_json_path, default_nc_path, default_png_path = _default_output_paths(
+        config, args.cycle
+    )
     json_path = Path(args.output_json) if args.output_json else default_json_path
     nc_path = Path(args.output_nc) if args.output_nc else default_nc_path
+    png_path = Path(args.output_png) if args.output_png else default_png_path
 
     obs_times = np.asarray(_as_data_array(raw_dilution).coords["obs_time"].values, dtype="datetime64[ns]")
     stations = np.asarray(_as_data_array(raw_dilution).coords["station"].values)
@@ -813,11 +894,14 @@ def main():
         "state_times": [str(pd.Timestamp(value)) for value in x_prior.time_coords],
         "json_path": str(json_path.resolve()),
         "nc_path": str(nc_path.resolve()),
+        "png_path": str(png_path.resolve()),
     }
     write_hx_outputs(json_path, nc_path, metadata, hx, obs_times, stations)
+    write_hx_plot(png_path, hx, cycle_hours=cycle_hours, stations=stations)
 
     print(json_path.resolve())
     print(nc_path.resolve())
+    print(png_path.resolve())
 
 
 if __name__ == "__main__":

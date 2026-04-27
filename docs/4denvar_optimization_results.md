@@ -130,3 +130,13 @@ Policy summary for the next tuning phase:
 Keep `B_scale_static = 3.0e-08` and `B_scale_flow = 1.5e-08` fixed for the next phase.
 After freezing the spatial baseline, sweep the B scales on top of `500 km` with `1x / 2x / 4x`.
 Treat `8x` as a stress-test upper bound only.
+
+---
+
+## 2026-04-27 Task 5 dilution compression comparison
+
+- Command: `python scripts/compare_dilution_compression.py --config config/config_fourdenvar_grid3_small_osse_2023_08_tunedB_corr_s500_b4_priorcov_rawobs.yml --cycle 1`
+- Outputs: `results/dilution_comparison_cycle001_s500_b4_priorcov.json`, `results/dilution_comparison_cycle001_s500_b4_priorcov.nc`, `results/dilution_comparison_cycle001_s500_b4_priorcov.png`
+- Result: spatial compression is negligible for this cycle (`raw_vs_space` RMSE `6.2e-17`), while temporal compression dominates the Hx error (`raw_vs_time` RMSE `2.424`, max abs diff `4.838`).
+- Combined space+time compression is effectively the same as temporal compression alone (`raw_vs_space_time` RMSE `2.425`), so the error is time-driven rather than space-driven.
+- Interpretation: the compression error is assimilation-relevant, not negligible, because it is comparable to or larger than the raw Hx magnitude in both `HXW` and `YC`.
