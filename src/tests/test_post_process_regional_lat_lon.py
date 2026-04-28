@@ -10,6 +10,7 @@ import xarray as xr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import post_process as post_process_module
 from plotting.flux_maps import plot_analysis_increment_monthly
 from post_process import post_process
 
@@ -305,6 +306,170 @@ def test_regional_cycling_post_process_derives_observation_outputs_when_inputs_e
             )
     finally:
         shutil.rmtree(tmp_root)
+
+
+def test_rawobs_late_temporal_post_process_prefers_cycle_diagnostics_for_observation_outputs():
+    tmp_root = Path.cwd() / "_codex_rawobs_diag_runtime"
+    if tmp_root.exists():
+        shutil.rmtree(tmp_root)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+
+    try:
+        input_dir, output_dir, run_dir, config, times = _make_regional_runtime(tmp_root, biosynth_type="TestBio")
+        config.update(
+            {
+                "use_raw_observation_operator": True,
+                "use_late_temporal_aggregation": True,
+                "sub_daily_agg": "1h",
+                "window_length": 2,
+                "cycle_interval": 2,
+                "stations": ["YC", "HXW"],
+            }
+        )
+
+        synth_dir = input_dir / "observations" / "synthetic"
+        synth_dir.mkdir(parents=True, exist_ok=True)
+        xr.Dataset(
+            {
+                "dat_X": (["station", "obs_time"], np.array([[100.0, 101.0], [200.0, 201.0]])),
+                "pressure": (["station", "obs_time"], np.ones((2, 2)) * 101325.0),
+                "temperature": (["station", "obs_time"], np.ones((2, 2)) * 20.0),
+            },
+            coords={"station": ["YC", "HXW"], "obs_time": times},
+        ).to_netcdf(synth_dir / "synth_TestBio.nc")
+
+        cycle_dir = run_dir / "cycle_001"
+        cycle_dir.mkdir(parents=True, exist_ok=True)
+        xr.Dataset(
+            {
+                "y_obs": (["observation"], np.array([100.0, 200.0, 101.0, 201.0])),
+                "y_prior": (["observation"], np.array([1.0, 10.0, 2.0, 20.0])),
+                "y_posterior": (["observation"], np.array([3.0, 30.0, 4.0, 40.0])),
+            }
+        ).to_netcdf(cycle_dir / "diagnostics.nc")
+
+        post_process(2023, 8, config)
+
+        with xr.open_dataset(run_dir / "prior_observations.nc") as prior_obs:
+            np.testing.assert_allclose(
+                prior_obs["dat_X"].values,
+                np.array([[1.0, 2.0], [10.0, 20.0]]),
+            )
+
+        with xr.open_dataset(run_dir / "post_observations.nc") as post_obs:
+            np.testing.assert_allclose(
+                post_obs["dat_X"].values,
+                np.array([[3.0, 4.0], [30.0, 40.0]]),
+            )
+
+        with xr.open_dataset(run_dir / "observations.nc") as observations:
+            np.testing.assert_allclose(
+                observations["dat_X"].values,
+                np.array([[100.0, 101.0], [200.0, 201.0]]),
+            )
+    finally:
+        shutil.rmtree(tmp_root)
+
+
+def test_match_flux_to_jacobian_grid_preserves_sum_semantics_for_landcell_posteriors():
+    target_grid = xr.Dataset(
+        {
+            "land": (["lat", "lon"], np.array([[1, 1, 1, 1]], dtype=float)),
+            "grididx": (["lat", "lon"], np.array([[0, 1, 2, 3]], dtype=float)),
+            "regidx": (["lat", "lon"], np.array([[0, 0, 1, 1]], dtype=float)),
+        },
+        coords={
+            "lat": np.array([0.0]),
+            "lon": np.array([10.0, 20.0, 30.0, 40.0]),
+        },
+    )
+
+    flux_dataset = xr.Dataset(
+        {
+            "NEE": (
+                ["time", "grid"],
+                np.array(
+                    [
+                        [1.0, 2.0, 10.0, 20.0],
+                        [3.0, 4.0, 30.0, 40.0],
+                    ]
+                ),
+            )
+        },
+        coords={
+            "time": np.array(["2023-08-01T00:00:00", "2023-08-01T03:00:00"], dtype="datetime64[ns]"),
+            "grid": np.arange(4),
+        },
+    )
+
+    jacobian = xr.Dataset(coords={"grid": np.array([0, 1])})
+    config = {
+        "use_regional_aggregation": True,
+        "flux_aggregation_method": "sum",
+        "n_regions": 2,
+    }
+
+    projected = post_process_module._match_flux_to_jacobian_grid(
+        flux_dataset,
+        jacobian,
+        config,
+        target_grid,
+    )
+
+    np.testing.assert_allclose(
+        projected["NEE"].values,
+        np.array(
+            [
+                [3.0, 30.0],
+                [7.0, 70.0],
+            ]
+        ),
+    )
+
+
+def test_compute_model_observations_aligns_flux_by_timestamp_not_row_index():
+    jacobian = xr.Dataset(
+        {
+            "H": (
+                ["obs_time", "station", "time", "grid"],
+                np.array(
+                    [
+                        [[[1.0]]],
+                        [[[1.0]]],
+                    ]
+                ),
+            )
+        },
+        coords={
+            "obs_time": np.array(
+                [
+                    "2023-08-01T00:00:00",
+                    "2023-08-01T03:00:00",
+                ],
+                dtype="datetime64[ns]",
+            ),
+            "station": ["YC"],
+            "time": [0],
+            "grid": [0],
+        },
+    )
+
+    flux_dataset = xr.Dataset(
+        {
+            "NEE": (
+                ["time", "grid"],
+                np.array([[5.0]]),
+            )
+        },
+        coords={
+            "time": np.array(["2023-08-01T03:00:00"], dtype="datetime64[ns]"),
+            "grid": [0],
+        },
+    )
+
+    simulated = post_process_module._compute_model_observations(jacobian, flux_dataset)
+
+    np.testing.assert_allclose(simulated, np.array([[0.0, 5.0]]))
 
 
 def test_regional_cycling_post_process_ignores_nan_jacobian_entries_in_observation_products():

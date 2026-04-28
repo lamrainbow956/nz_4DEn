@@ -241,7 +241,7 @@ def _native_region_map_from_target_grid(target_grid):
     return len(region_map), region_map
 
 
-def _project_flux_to_native_region_space(flux_dataset, target_grid, jacobian_grid_coords):
+def _project_flux_to_native_region_space(flux_dataset, target_grid, jacobian_grid_coords, aggregation_method='mean'):
     """
     Project land-cell fluxes onto the full native-region Jacobian space.
     Missing native regions remain zero.
@@ -266,7 +266,12 @@ def _project_flux_to_native_region_space(flux_dataset, target_grid, jacobian_gri
         jac_column = np.where(jacobian_grid_coords == region_id)[0]
         if len(jac_column) == 0:
             continue
-        projected[:, jac_column[0]] = np.mean(flux_values[:, member_indices], axis=1)
+        if aggregation_method == 'sum':
+            projected[:, jac_column[0]] = np.sum(flux_values[:, member_indices], axis=1)
+        elif aggregation_method == 'mean':
+            projected[:, jac_column[0]] = np.mean(flux_values[:, member_indices], axis=1)
+        else:
+            raise ValueError(f"Unknown aggregation_method: {aggregation_method}")
 
     return xr.Dataset(
         {'NEE': (['time', 'grid'], projected)},
@@ -287,7 +292,12 @@ def _match_flux_to_jacobian_grid(flux_dataset, jacobian, config, target_grid):
         )
 
     aggregation_method = config.get('flux_aggregation_method', 'mean')
-    native_projected = _project_flux_to_native_region_space(flux_dataset, target_grid, jacobian['grid'].data)
+    native_projected = _project_flux_to_native_region_space(
+        flux_dataset,
+        target_grid,
+        jacobian['grid'].data,
+        aggregation_method=aggregation_method,
+    )
     if native_projected is not None:
         return native_projected
 
@@ -341,6 +351,120 @@ def _build_simulated_observation_dataset(values, observation_template):
     return dataset
 
 
+def _parse_step_hours(step):
+    step_str = str(step).strip().lower()
+    if step_str.endswith("h"):
+        step_str = step_str[:-1]
+    return max(1, int(float(step_str)))
+
+
+def _compute_cycle_hours(cycle_idx, config, n_time_steps):
+    window_length = config.get("window_length", 6)
+    cycle_interval = config.get("cycle_interval", 2)
+    start_step = (cycle_idx - 1) * cycle_interval + 1
+    end_step = min(start_step + window_length - 1, n_time_steps)
+    return list(range(start_step, end_step + 1))
+
+
+def _build_observation_dataset(values, station_coords, obs_time_coords):
+    return xr.Dataset(
+        {
+            "dat_X": (["station", "obs_time"], values),
+        },
+        coords={
+            "station": station_coords,
+            "obs_time": obs_time_coords,
+        },
+    )
+
+
+def _save_rawobs_cycle_diagnostic_observation_products(config, observation_template):
+    if not config.get("use_raw_observation_operator", False):
+        return False
+    if not config.get("use_late_temporal_aggregation", False):
+        return False
+
+    data_dir = _resolve_run_data_dir(config)
+    cycle_dirs = sorted(
+        [
+            path for path in os.listdir(data_dir)
+            if path.startswith("cycle_") and os.path.isdir(os.path.join(data_dir, path))
+        ]
+    )
+    if not cycle_dirs:
+        return False
+
+    n_station = int(observation_template.sizes.get("station", 0))
+    n_obs_time = int(observation_template.sizes.get("obs_time", 0))
+    if n_station <= 0 or n_obs_time <= 0:
+        return False
+
+    obs_time_values = pd.to_datetime(observation_template["obs_time"].data)
+    station_values = observation_template["station"].data
+    step_hours = _parse_step_hours(config.get("sub_daily_agg", config.get("obs_agg", "1h")))
+
+    aggregated = {
+        "observations": {},
+        "true_observations": {},
+        "prior_observations": {},
+        "post_observations": {},
+    }
+
+    for cycle_name in cycle_dirs:
+        diag_path = os.path.join(data_dir, cycle_name, "diagnostics.nc")
+        if not os.path.exists(diag_path):
+            continue
+        cycle_idx = int(cycle_name.split("_")[-1])
+        cycle_hours = _compute_cycle_hours(cycle_idx, config, n_obs_time)
+        bucket_ids = sorted({(int(hour) - 1) // step_hours for hour in cycle_hours})
+        if not bucket_ids:
+            continue
+
+        with xr.open_dataset(diag_path) as diagnostics:
+            required = ("y_obs", "y_prior", "y_posterior")
+            if not all(name in diagnostics for name in required):
+                continue
+
+            cycle_values = {
+                "observations": np.asarray(diagnostics["y_obs"].values, dtype=float),
+                "true_observations": np.asarray(diagnostics["y_obs"].values, dtype=float),
+                "prior_observations": np.asarray(diagnostics["y_prior"].values, dtype=float),
+                "post_observations": np.asarray(diagnostics["y_posterior"].values, dtype=float),
+            }
+
+        expected_size = len(bucket_ids) * n_station
+        if any(values.size != expected_size for values in cycle_values.values()):
+            continue
+
+        for output_name, values in cycle_values.items():
+            reshaped = values.reshape(len(bucket_ids), n_station)
+            for row_idx, bucket_id in enumerate(bucket_ids):
+                end_idx = min((bucket_id + 1) * step_hours - 1, len(obs_time_values) - 1)
+                timestamp = obs_time_values[end_idx]
+                aggregated[output_name].setdefault(timestamp, []).append(reshaped[row_idx])
+
+    if not aggregated["post_observations"]:
+        return False
+
+    stitched_times = sorted(aggregated["post_observations"].keys())
+    for output_name, values_by_time in aggregated.items():
+        stitched_values = np.stack(
+            [
+                np.mean(np.stack(values_by_time[timestamp], axis=0), axis=0)
+                for timestamp in stitched_times
+            ],
+            axis=1,
+        )
+        dataset = _build_observation_dataset(
+            stitched_values,
+            station_coords=station_values,
+            obs_time_coords=np.array(stitched_times, dtype="datetime64[ns]"),
+        )
+        save(dataset, output_name, config)
+
+    return True
+
+
 def _compute_model_observations(jacobian, flux_dataset):
     """
     Compute simulated observations from a 4D Jacobian and flux dataset.
@@ -349,18 +473,45 @@ def _compute_model_observations(jacobian, flux_dataset):
     flux = flux_dataset['NEE'].data
     n_obs_time, n_station, n_lags, _ = H.shape
     n_flux_time = flux.shape[0]
-    obs_to_flux_ratio = max(1, int(round(n_obs_time / n_flux_time))) if n_flux_time else 1
+
+    flux_times = flux_dataset.coords.get('time')
+    jac_obs_times = jacobian.coords.get('obs_time')
+    use_time_alignment = (
+        flux_times is not None
+        and jac_obs_times is not None
+        and np.issubdtype(np.asarray(flux_times.values).dtype, np.datetime64)
+        and np.issubdtype(np.asarray(jac_obs_times.values).dtype, np.datetime64)
+    )
+
+    if use_time_alignment:
+        flux_time_values = np.asarray(flux_times.values).astype('datetime64[ns]')
+        jac_obs_time_values = np.asarray(jac_obs_times.values).astype('datetime64[ns]')
+        flux_time_to_index = {timestamp: idx for idx, timestamp in enumerate(flux_time_values)}
+        if len(flux_time_values) >= 2:
+            step = flux_time_values[1] - flux_time_values[0]
+        elif len(jac_obs_time_values) >= 2:
+            step = jac_obs_time_values[1] - jac_obs_time_values[0]
+        else:
+            step = np.timedelta64(0, 'ns')
+    else:
+        obs_to_flux_ratio = max(1, int(round(n_obs_time / n_flux_time))) if n_flux_time else 1
 
     simulated = np.zeros((n_station, n_obs_time), dtype=float)
     for obs_idx in range(n_obs_time):
         for station_idx in range(n_station):
             for lag_idx in range(n_lags):
-                flux_obs_idx = obs_idx - lag_idx
-                if flux_obs_idx < 0:
-                    continue
-                flux_time_idx = flux_obs_idx // obs_to_flux_ratio
-                if flux_time_idx >= n_flux_time:
-                    continue
+                if use_time_alignment:
+                    flux_timestamp = jac_obs_time_values[obs_idx] - lag_idx * step
+                    flux_time_idx = flux_time_to_index.get(flux_timestamp)
+                    if flux_time_idx is None:
+                        continue
+                else:
+                    flux_obs_idx = obs_idx - lag_idx
+                    if flux_obs_idx < 0:
+                        continue
+                    flux_time_idx = flux_obs_idx // obs_to_flux_ratio
+                    if flux_time_idx >= n_flux_time:
+                        continue
                 simulated[station_idx, obs_idx] += np.sum(
                     H[obs_idx, station_idx, lag_idx, :] * flux[flux_time_idx, :]
                 )
@@ -376,18 +527,21 @@ def _save_observation_products(config, grid):
         return False
 
     try:
-        jacobian_path = resolve_jacobian_path(config)
-    except Exception:
-        return False
-    if not os.path.exists(jacobian_path):
-        return False
-
-    try:
         observation_template = ObsPreprocessor(config).load_observations().load()
     except Exception:
         return False
 
     if 'obs_time' not in observation_template.dims or 'station' not in observation_template.dims:
+        return False
+
+    if _save_rawobs_cycle_diagnostic_observation_products(config, observation_template):
+        return True
+
+    try:
+        jacobian_path = resolve_jacobian_path(config)
+    except Exception:
+        return False
+    if not os.path.exists(jacobian_path):
         return False
 
     with xr.open_dataset(jacobian_path) as jacobian_source:

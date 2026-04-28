@@ -17,6 +17,8 @@ from utils.regional_aggregation import (
     distribute_regions_to_grid_by_prior,
     get_region_centroids,
     get_regional_aggregation_config,
+    get_regional_redistribution_config,
+    resolve_flux_redistribution_method,
 )
 
 
@@ -206,9 +208,90 @@ class TestRegionalAggregationConfig:
 
         assert centroids == [(15.0, 100.0), (15.0, 130.0)]
 
+    def test_get_regional_redistribution_config_expands_native_region_members_to_land_cells(self):
+        root = os.path.join("E:/CARBON-NZ/tests/.tmp", "regional-redistribution-config")
+        if os.path.exists(root):
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+        grid_dir = os.path.join(root, "grid")
+        os.makedirs(grid_dir, exist_ok=True)
+
+        ds = xr.Dataset(
+            data_vars={
+                "regidx": (("lat", "lon"), np.array([[0, 0, 1], [1, 2, 2]], dtype=float)),
+                "grididx": (("lat", "lon"), np.array([[0, 0, 1], [1, 2, 2]], dtype=float)),
+                "land": (("lat", "lon"), np.ones((2, 3), dtype=float)),
+                "area": (("lat", "lon"), np.ones((2, 3), dtype=float)),
+            },
+            coords={"lat": [0.0, 1.0], "lon": [10.0, 11.0, 12.0]},
+        )
+        ds.to_netcdf(os.path.join(grid_dir, "grid_test.nc"))
+
+        region_map_path = os.path.join(grid_dir, "custom_merge.json")
+        with open(region_map_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "n_regions": 2,
+                    "index_space": "native_region",
+                    "region_map": {
+                        "0": [0, 1],
+                        "1": [2],
+                    },
+                },
+                f,
+            )
+
+        n_regions, region_map, region_areas = get_regional_redistribution_config(
+            {
+                "input_dir": root,
+                "grid_file": "grid_test.nc",
+                "prior_flux_grid_file": "grid_test.nc",
+                "region_map_file": region_map_path,
+            }
+        )
+
+        assert n_regions == 2
+        np.testing.assert_array_equal(region_map[0], np.array([0, 1, 2, 3]))
+        np.testing.assert_array_equal(region_map[1], np.array([4, 5]))
+        assert region_areas[0] == 4.0
+        assert region_areas[1] == 2.0
+
 
 class TestRegionalRedistribution:
     """Test stable redistribution from regions back to grid space."""
+
+    def test_resolve_flux_redistribution_method_defaults_to_mean_for_native_region_rawobs(self):
+        root = os.path.join("E:/CARBON-NZ/tests/.tmp", "regional-redistribution-method")
+        if os.path.exists(root):
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+        grid_dir = os.path.join(root, "grid")
+        os.makedirs(grid_dir, exist_ok=True)
+
+        region_map_path = os.path.join(grid_dir, "custom_merge.json")
+        with open(region_map_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "n_regions": 2,
+                    "index_space": "native_region",
+                    "region_map": {
+                        "0": [0],
+                        "1": [1],
+                    },
+                },
+                f,
+            )
+
+        method = resolve_flux_redistribution_method(
+            {
+                "input_dir": root,
+                "region_map_file": region_map_path,
+                "use_raw_observation_operator": True,
+                "flux_aggregation_method": "sum",
+            }
+        )
+
+        assert method == "mean"
 
     def test_distribute_regions_to_grid_by_prior_uses_nonnegative_weights_for_mixed_sign_prior(self):
         regional_flux = np.array([[6.0]])
@@ -221,10 +304,11 @@ class TestRegionalRedistribution:
             n_grid=3,
             prior_flux_grid=prior_flux_grid,
             time_indices=np.array([0]),
+            aggregation_method='mean',
         )
 
         assert np.all(result >= 0.0)
-        assert np.isclose(result.sum(), 6.0)
+        assert np.isclose(result.mean(), 6.0)
 
     def test_distribute_regions_to_grid_by_prior_falls_back_when_local_template_is_zero(self):
         regional_flux = np.array([[3.0]])
@@ -240,7 +324,8 @@ class TestRegionalRedistribution:
             n_grid=3,
             prior_flux_grid=prior_flux_grid,
             time_indices=np.array([0]),
+            aggregation_method='mean',
         )
 
-        assert np.isclose(result.sum(), 3.0)
+        assert np.isclose(result.mean(), 3.0)
         assert result[0, 2] > result[0, 1] > result[0, 0]

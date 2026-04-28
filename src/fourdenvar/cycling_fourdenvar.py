@@ -36,6 +36,7 @@ from utils.regional_aggregation import (
     distribute_regions_to_grid_by_prior,
     convert_region_map_to_shape_operator_regions,
     resolve_flux_aggregation_method,
+    resolve_flux_redistribution_method,
 )
 from construct_jacobian import (
     construct_jacobian,
@@ -1741,7 +1742,7 @@ def combine_and_distribute_posterior(result_dir: str, output_path: str,
         print(f"  Distributing regional posterior to grid scale...")
 
         # Load region map and prior flux for weights
-        flux_aggregation_method = resolve_flux_aggregation_method(config)
+        flux_redistribution_method = resolve_flux_redistribution_method(config)
         _, redistribution_map, _ = get_regional_redistribution_config(config)
 
         # Load prior flux for spatial distribution weights
@@ -1825,7 +1826,7 @@ def combine_and_distribute_posterior(result_dir: str, output_path: str,
         # Distribute using prior flux spatial distribution
         posterior_grid = distribute_regions_to_grid_by_prior(
             combined_ds['NEE'].values, redistribution_map, n_grid_total,
-            prior_flux_grid, time_indices, aggregation_method=flux_aggregation_method
+            prior_flux_grid, time_indices, aggregation_method=flux_redistribution_method
         )
 
         # Load grid coordinates for output

@@ -20,6 +20,60 @@ import os
 from typing import Dict, Tuple, List, Optional
 
 
+def resolve_flux_aggregation_method(config: dict) -> str:
+    """
+    Resolve regional flux semantics for the current run.
+
+    The experimental raw-observation path uses a sum-preserving regional state so
+    that the same spatial shape operator S can expand the state back to the
+    native grid without changing the regional total. Existing configs keep their
+    current behavior unless they explicitly opt in.
+    """
+    if 'flux_aggregation_method' in config:
+        return config['flux_aggregation_method']
+    if config.get('use_raw_observation_operator', False):
+        return 'sum'
+    return 'mean'
+
+
+def resolve_flux_redistribution_method(config: dict) -> str:
+    """
+    Resolve how regional posterior fluxes should be redistributed to land cells.
+
+    This is distinct from the internal regional-state aggregation semantics used
+    by the raw-observation operator. When custom region maps are defined in
+    native-region space, the redistributed land-cell product should preserve the
+    native-grid mean flux scale rather than the raw-operator sum semantics.
+    """
+    if 'flux_redistribution_method' in config:
+        return config['flux_redistribution_method']
+
+    region_data = _load_custom_region_map_data(config)
+    if region_data is not None:
+        declared_index_space = str(region_data.get('index_space', '')).strip().lower()
+        if declared_index_space == 'native_region':
+            return 'mean'
+
+    return resolve_flux_aggregation_method(config)
+
+
+def convert_region_map_to_shape_operator_regions(region_map: Dict[int, np.ndarray]) -> Dict[str, List[Dict[str, List[int]]]]:
+    """
+    Convert the internal {region_id: jacobian_indices} map into the structure
+    expected by raw_observation_operator.build_region_shape_operator().
+    """
+    regions = []
+    for region_id in sorted(region_map.keys()):
+        indices = np.asarray(region_map[region_id], dtype=int)
+        regions.append(
+            {
+                "region_id": int(region_id),
+                "jacobian_indices": indices.tolist(),
+            }
+        )
+    return {"regions": regions}
+
+
 def _load_native_region_map(ds: xr.Dataset) -> Tuple[int, Dict[int, np.ndarray], Dict[int, float], np.ndarray]:
     """
     Build the native region->Jacobian-index map from the grid file `regidx`.
@@ -63,6 +117,65 @@ def _load_native_region_map(ds: xr.Dataset) -> Tuple[int, Dict[int, np.ndarray],
     return n_regions, region_map, region_areas, land_grididx
 
 
+def _load_native_landcell_region_map(ds: xr.Dataset) -> Tuple[int, Dict[int, np.ndarray], Dict[int, float]]:
+    """
+    Build the native region -> flattened land-cell index map from the target grid.
+    """
+    if 'regidx' not in ds.variables:
+        raise ValueError("grid.nc does not contain 'regidx' variable for regional redistribution")
+
+    regidx = ds['regidx'].values
+    land = ds['land'].values if 'land' in ds.variables else ~np.isnan(ds['grididx'].values)
+    area = ds['area'].values if 'area' in ds.variables else None
+
+    land_mask = (land == 1) if land.dtype != bool else land
+    land_regidx = regidx[land_mask]
+    unique_regions = np.unique(land_regidx[~np.isnan(land_regidx)]).astype(int)
+
+    region_map: Dict[int, np.ndarray] = {}
+    region_areas: Dict[int, float] = {}
+    for reg_id in unique_regions:
+        member_indices = np.where(land_regidx == reg_id)[0]
+        region_map[int(reg_id)] = member_indices.astype(int)
+        if area is not None:
+            region_areas[int(reg_id)] = float(np.sum(area[(regidx == reg_id) & land_mask]))
+        else:
+            region_areas[int(reg_id)] = float(len(member_indices))
+
+    return len(unique_regions), region_map, region_areas
+
+
+def _resolve_region_map_file(config: dict) -> Optional[str]:
+    region_map_file = config.get('region_map_file')
+    if not region_map_file:
+        return None
+
+    if os.path.isabs(region_map_file):
+        return region_map_file if os.path.exists(region_map_file) else None
+
+    candidate = os.path.join(config.get('workflow_dir', ''), region_map_file)
+    if os.path.exists(candidate):
+        return candidate
+
+    candidate = os.path.join(config.get('input_dir', ''), region_map_file)
+    if os.path.exists(candidate):
+        return candidate
+
+    return None
+
+
+def _load_custom_region_map_data(config: dict) -> Optional[dict]:
+    region_map_file = _resolve_region_map_file(config)
+    if region_map_file is None:
+        return None
+
+    with open(region_map_file, 'r', encoding='utf-8') as f:
+        region_data = json.load(f)
+
+    region_data['_resolved_path'] = region_map_file
+    return region_data
+
+
 def _resolve_custom_region_map(
     config: dict,
     native_region_map: Dict[int, np.ndarray],
@@ -78,20 +191,10 @@ def _resolve_custom_region_map(
     - native-equivalent map: if the file already matches the native region count and IDs, ignore it and
       keep the grid-file-derived native map. This preserves current grid3_smooth configs.
     """
-    region_map_file = config.get('region_map_file')
-    if not region_map_file:
+    region_data = _load_custom_region_map_data(config)
+    if region_data is None:
         return len(native_region_map), native_region_map, native_region_areas
-
-    if not os.path.isabs(region_map_file):
-        region_map_file = os.path.join(config.get('workflow_dir', ''), region_map_file)
-        if not os.path.exists(region_map_file):
-            region_map_file = os.path.join(config.get('input_dir', ''), region_map_file)
-
-    if not os.path.exists(region_map_file):
-        return len(native_region_map), native_region_map, native_region_areas
-
-    with open(region_map_file, 'r', encoding='utf-8') as f:
-        region_data = json.load(f)
+    region_map_file = region_data['_resolved_path']
 
     custom_region_map = {
         int(k): np.array(v, dtype=int)
@@ -178,6 +281,61 @@ def get_regional_aggregation_config(config: dict) -> Tuple[int, np.ndarray, Dict
         ds.close()
 
 
+def get_regional_redistribution_config(config: dict) -> Tuple[int, Dict[int, np.ndarray], Dict[int, float]]:
+    """
+    Resolve a region -> target land-cell map for redistributing regional fluxes.
+
+    This differs from `get_regional_aggregation_config()`, which returns indices
+    in the native Jacobian/state space.
+    """
+    input_dir = config.get('input_dir', '')
+    grid_file = config.get('prior_flux_grid_file') or config.get('grid_file', 'grid.nc')
+    grid_path = os.path.join(input_dir, 'grid', grid_file)
+
+    if not os.path.exists(grid_path):
+        raise FileNotFoundError(f"Grid file not found: {grid_path}")
+
+    ds = xr.open_dataset(grid_path)
+    try:
+        native_n_regions, native_region_map, native_region_areas = _load_native_landcell_region_map(ds)
+        region_data = _load_custom_region_map_data(config)
+        if region_data is None:
+            return native_n_regions, native_region_map, native_region_areas
+
+        custom_region_map = {
+            int(k): np.array(v, dtype=int)
+            for k, v in region_data.get('region_map', {}).items()
+        }
+        if not custom_region_map:
+            return native_n_regions, native_region_map, native_region_areas
+
+        declared_index_space = str(region_data.get('index_space', '')).strip().lower()
+        max_custom_index = max(int(np.max(v)) for v in custom_region_map.values() if len(v) > 0)
+
+        if declared_index_space == 'native_region' or max_custom_index < native_n_regions:
+            merged_region_map: Dict[int, np.ndarray] = {}
+            merged_region_areas: Dict[int, float] = {}
+            for new_region_id in sorted(custom_region_map):
+                member_regions = custom_region_map[new_region_id]
+                missing = [int(r) for r in member_regions if int(r) not in native_region_map]
+                if missing:
+                    raise ValueError(
+                        f"Custom region map {region_data['_resolved_path']} references native regions not present in grid: {missing}"
+                    )
+                merged_region_map[new_region_id] = np.unique(
+                    np.concatenate([native_region_map[int(r)] for r in member_regions])
+                ).astype(int)
+                merged_region_areas[new_region_id] = float(
+                    sum(native_region_areas[int(r)] for r in member_regions)
+                )
+            return len(merged_region_map), merged_region_map, merged_region_areas
+
+        direct_region_areas = {reg_id: float(len(indices)) for reg_id, indices in custom_region_map.items()}
+        return len(custom_region_map), custom_region_map, direct_region_areas
+    finally:
+        ds.close()
+
+
 def aggregate_flux_to_regions(flux: np.ndarray, region_map: Dict, n_regions: int,
                                region_areas: Optional[Dict] = None,
                                aggregation_method: str = 'mean') -> np.ndarray:
@@ -256,7 +414,8 @@ def _normalize_template(template: np.ndarray) -> Optional[np.ndarray]:
 
 def distribute_regions_to_grid_by_prior(regional_flux: np.ndarray, region_map: Dict,
                                          n_grid: int, prior_flux_grid: np.ndarray,
-                                         time_indices: np.ndarray = None) -> np.ndarray:
+                                         time_indices: np.ndarray = None,
+                                         aggregation_method: str = 'mean') -> np.ndarray:
     """
     将区域通量分配回网格尺度，使用 prior flux 的空间分布作为权重。
 
@@ -295,7 +454,13 @@ def distribute_regions_to_grid_by_prior(regional_flux: np.ndarray, region_map: D
             weights = _normalize_template(local_template)
             if weights is None:
                 weights = monthly_weights if monthly_weights is not None else uniform_weights
-            grid_flux[row, jac_indices] = regional_flux[row, i] * weights
+            if aggregation_method == 'mean':
+                scale = float(len(jac_indices))
+            elif aggregation_method == 'sum':
+                scale = 1.0
+            else:
+                raise ValueError(f"Unknown aggregation_method: {aggregation_method}")
+            grid_flux[row, jac_indices] = regional_flux[row, i] * scale * weights
 
     return grid_flux
 
