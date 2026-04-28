@@ -378,11 +378,26 @@ def _build_observation_dataset(values, station_coords, obs_time_coords):
     )
 
 
-def _save_rawobs_cycle_diagnostic_observation_products(config, observation_template):
-    if not config.get("use_raw_observation_operator", False):
-        return False
-    if not config.get("use_late_temporal_aggregation", False):
-        return False
+def _diagnostics_source_path(diagnostics):
+    """
+    Return the explicit cycle-diagnostics source label when present.
+    """
+    if "late_temporal_source_path" not in diagnostics:
+        return None
+
+    value = np.asarray(diagnostics["late_temporal_source_path"].values)
+    if value.shape == ():
+        value = value.item()
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    return str(value).strip()
+
+
+def _save_hourly_native_cycle_diagnostic_observation_products(config, observation_template):
+    """
+    Stitch observation-space products from cycle diagnostics that explicitly
+    identify the hourly-native source path.
+    """
 
     data_dir = _resolve_run_data_dir(config)
     cycle_dirs = sorted(
@@ -423,6 +438,8 @@ def _save_rawobs_cycle_diagnostic_observation_products(config, observation_templ
         with xr.open_dataset(diag_path) as diagnostics:
             required = ("y_obs", "y_prior", "y_posterior")
             if not all(name in diagnostics for name in required):
+                continue
+            if _diagnostics_source_path(diagnostics) != "hourly_native_response":
                 continue
 
             cycle_values = {
@@ -534,7 +551,7 @@ def _save_observation_products(config, grid):
     if 'obs_time' not in observation_template.dims or 'station' not in observation_template.dims:
         return False
 
-    if _save_rawobs_cycle_diagnostic_observation_products(config, observation_template):
+    if _save_hourly_native_cycle_diagnostic_observation_products(config, observation_template):
         return True
 
     try:

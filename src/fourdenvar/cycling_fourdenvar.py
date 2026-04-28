@@ -46,10 +46,11 @@ from construct_jacobian import (
     validate_jacobian_semantics,
 )
 
-
-COMPRESSED_JACOBIAN_SOURCE_PATH = "compressed_jacobian_file"
-LATE_REAGGREGATED_JACOBIAN_SOURCE_PATH = "late_temporal_reaggregation_from_loaded_jacobian"
 HOURLY_NATIVE_RESPONSE_SOURCE_PATH = "hourly_native_response"
+DEPRECATED_RUNTIME_SWITCHES = (
+    "use_late_temporal_aggregation",
+    "use_raw_observation_operator",
+)
 
 
 def compute_n_cycles(config, n_time_steps):
@@ -370,6 +371,19 @@ def aggregate_flux_to_cycle_state_times(
     return aggregated
 
 
+def reject_deprecated_runtime_switches(config: Dict) -> None:
+    """
+    Hard-cut legacy runtime switches from the FourDEnVar cycling path.
+    """
+    deprecated = [key for key in DEPRECATED_RUNTIME_SWITCHES if key in config]
+    if deprecated:
+        quoted = ", ".join(f"'{key}'" for key in deprecated)
+        raise ValueError(
+            f"Found deprecated runtime switch {quoted}. "
+            "FourDEnVar cycling now always uses hourly_native_response."
+        )
+
+
 def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
     """
     Main cycling 4DEnVar driver: execute sliding window cycling 4DEnVar.
@@ -382,6 +396,7 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
         cycle_results: List of FourDEnVarResult for each cycle
     """
     print('#~~~~~~~~~~~~~~~ Running Cycling 4DEnVar ~~~~~~~~~~~~~~~#')
+    reject_deprecated_runtime_switches(config)
 
     # 0. Validate or generate Jacobian
     print("\n...Validating or generating Jacobian...")
@@ -472,47 +487,39 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
             x_prior = build_cycle_prior(cycle_hours, config)
             print(f"  Using original prior flux from file (cycle 1)")
 
-        # 4. Extract Jacobian / response source for this cycle
-        region_shape_operator = None
-        source_path = COMPRESSED_JACOBIAN_SOURCE_PATH
-        if config.get('use_late_temporal_aggregation', False):
-            region_shape_operator = build_region_shape_operator_for_cycle(cycle_hours, config)
-            native_state_flux = build_native_state_flux_for_cycle(
-                x_prior=x_prior,
-                cycle_hours=cycle_hours,
-                config=config,
-                region_shape_operator=region_shape_operator,
-            )
-            hourly_local_h = build_hourly_native_response_source_for_cycle(
-                config=config,
-                cycle_hours=cycle_hours,
-                jacobian_start_date=jacobian_start_date,
-                native_state_flux=native_state_flux,
-                state_times=np.asarray(x_prior.time_coords, dtype='datetime64[ns]'),
-                dilution_dir=config.get('dilution_dir'),
-            )
-            h_full_hourly = np.zeros(
-                (
-                    max(cycle_hours),
-                    hourly_local_h.shape[1],
-                    hourly_local_h.shape[2],
-                    hourly_local_h.shape[3],
-                ),
-                dtype=float,
-            )
-            for obs_idx, cycle_hour in enumerate(cycle_hours):
-                h_full_hourly[cycle_hour - 1, :, :, :] = hourly_local_h[obs_idx]
-            H_cycle_native = extract_native_jacobian_for_cycle(h_full_hourly, cycle_hours, config)
-            source_path = HOURLY_NATIVE_RESPONSE_SOURCE_PATH
-        else:
-            H_cycle_native = extract_native_jacobian_for_cycle(H_full, cycle_hours, config)
-
-        H_cycle = aggregate_jacobian_for_cycle(H_cycle_native, config)
+        # 4. Build the hourly native response source for this cycle.
+        region_shape_operator = build_region_shape_operator_for_cycle(cycle_hours, config)
+        native_state_flux = build_native_state_flux_for_cycle(
+            x_prior=x_prior,
+            cycle_hours=cycle_hours,
+            config=config,
+            region_shape_operator=region_shape_operator,
+        )
+        hourly_local_h = build_hourly_native_response_source_for_cycle(
+            config=config,
+            cycle_hours=cycle_hours,
+            jacobian_start_date=jacobian_start_date,
+            native_state_flux=native_state_flux,
+            state_times=np.asarray(x_prior.time_coords, dtype='datetime64[ns]'),
+            dilution_dir=config.get('dilution_dir'),
+        )
+        h_full_hourly = np.zeros(
+            (
+                max(cycle_hours),
+                hourly_local_h.shape[1],
+                hourly_local_h.shape[2],
+                hourly_local_h.shape[3],
+            ),
+            dtype=float,
+        )
+        for obs_idx, cycle_hour in enumerate(cycle_hours):
+            h_full_hourly[cycle_hour - 1, :, :, :] = hourly_local_h[obs_idx]
+        H_cycle_native = extract_native_jacobian_for_cycle(h_full_hourly, cycle_hours, config)
+        source_path = HOURLY_NATIVE_RESPONSE_SOURCE_PATH
 
         # 5. Extract observations for this cycle
         y_cycle_hourly = extract_obs_for_cycle(y_full, cycle_hours, config)
         y_cycle = y_cycle_hourly
-        observation_aggregation = None
         if config.get('subtract_inactive_background', False):
             x_prior_native_background = build_cycle_prior_native(cycle_hours, config)
             y_cycle = adjust_obs_for_inactive_background(
@@ -523,46 +530,40 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
             )
             print("  Subtracted inactive-region prior background from observations")
 
-        if config.get('use_late_temporal_aggregation', False):
-            if len(cycle_hours) == 0:
-                raise ValueError("Late temporal aggregation requires non-empty cycle_hours")
+        if len(cycle_hours) == 0:
+            raise ValueError("Hourly native response path requires non-empty cycle_hours")
 
-            n_station = config.get('_n_station_from_jacobian')
-            if n_station is None:
-                n_station = H_cycle_native.shape[0] // len(cycle_hours)
-            if n_station * len(cycle_hours) != H_cycle_native.shape[0]:
-                raise ValueError(
-                    "Late temporal aggregation requires hourly native operator rows "
-                    "to factor into cycle hours x stations"
-                )
-            if y_cycle_hourly.size != H_cycle_native.shape[0]:
-                raise ValueError(
-                    "Late temporal aggregation requires extracted observations to align "
-                    "with the hourly native operator rows"
-                )
+        n_station = config.get('_n_station_from_jacobian')
+        if n_station is None:
+            n_station = H_cycle_native.shape[0] // len(cycle_hours)
+        if n_station * len(cycle_hours) != H_cycle_native.shape[0]:
+            raise ValueError(
+                "Hourly native response path requires operator rows "
+                "to factor into cycle hours x stations"
+            )
+        if y_cycle_hourly.size != H_cycle_native.shape[0]:
+            raise ValueError(
+                "Hourly native response path requires extracted observations to align "
+                "with the hourly native operator rows"
+            )
 
-            observation_aggregation = build_cycle_observation_aggregation_matrix(
-                obs_hours=cycle_hours,
-                sub_daily_agg=config.get('sub_daily_agg', config.get('obs_agg', '3h')),
-                n_stations=n_station,
-                reduction='sum',
-            )
-            if region_shape_operator is None:
-                region_shape_operator = build_region_shape_operator_for_cycle(cycle_hours, config)
-            H_cycle = build_late_temporal_cycle_operator(
-                hourly_native_operator=H_cycle_native,
-                observation_aggregation=observation_aggregation,
-                region_shape_operator=region_shape_operator,
-            )
-            y_cycle = observation_aggregation @ y_cycle_hourly
-            print(f"  Late temporal aggregation enabled: H_cycle shape {H_cycle.shape}, y_cycle length {len(y_cycle)}")
+        observation_aggregation = build_cycle_observation_aggregation_matrix(
+            obs_hours=cycle_hours,
+            sub_daily_agg=config.get('sub_daily_agg', config.get('obs_agg', '3h')),
+            n_stations=n_station,
+            reduction='sum',
+        )
+        H_cycle = build_late_temporal_cycle_operator(
+            hourly_native_operator=H_cycle_native,
+            observation_aggregation=observation_aggregation,
+            region_shape_operator=region_shape_operator,
+        )
+        y_cycle = observation_aggregation @ y_cycle_hourly
+        print(f"  Hourly native response path enabled: H_cycle shape {H_cycle.shape}, y_cycle length {len(y_cycle)}")
 
         # 6. Build observation error covariance
-        if observation_aggregation is not None:
-            R_cycle_hourly = build_observation_error_covariance(len(y_cycle_hourly), config)
-            R_cycle = observation_aggregation @ R_cycle_hourly @ observation_aggregation.T
-        else:
-            R_cycle = build_observation_error_covariance(len(y_cycle), config)
+        R_cycle_hourly = build_observation_error_covariance(len(y_cycle_hourly), config)
+        R_cycle = observation_aggregation @ R_cycle_hourly @ observation_aggregation.T
 
         # 7. Build background error covariance
         B_static, B_flow = build_background_error_covariance(x_prior, config)
@@ -583,14 +584,6 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
             'bias_scalar_unc': config.get('bias_scalar_unc', 0.5),
             'observation_operator_source_path': source_path,
         }
-        if config.get('use_raw_observation_operator', False) and not config.get('use_late_temporal_aggregation', False):
-            envar_config['use_raw_observation_operator'] = True
-            envar_config['raw_observation_operator'] = H_cycle_native
-            envar_config['raw_observation_aggregation'] = np.eye(len(y_cycle))
-            envar_config['region_shape_operator'] = build_region_shape_operator_for_cycle(
-                cycle_hours,
-                config,
-            )
 
         # 9. Run 4DEnVar for this cycle
         engine = FourDEnVarEngine(envar_config)
@@ -609,21 +602,20 @@ def cycling_fourdenvar(config: Dict, output_dir: str) -> List[FourDEnVarResult]:
             bias_models=bias_models if bias_models else None
         )
 
-        if observation_aggregation is not None:
-            x_prior_flat = x_prior.to_flat()
-            hourly_hx = H_cycle_native @ region_shape_operator @ x_prior_flat
-            aggregated_hx = observation_aggregation @ hourly_hx
-            result.late_temporal_diagnostics = {
-                "source_path": source_path,
-                "hourly_hx": np.asarray(hourly_hx, dtype=float),
-                "aggregated_hx": np.asarray(aggregated_hx, dtype=float),
-                "aggregated_y": np.asarray(y_cycle, dtype=float),
-                "summary": summarize_late_temporal_diagnostics(
-                    hourly_hx=hourly_hx,
-                    aggregated_hx=aggregated_hx,
-                    aggregated_y=y_cycle,
-                ),
-            }
+        x_prior_flat = x_prior.to_flat()
+        hourly_hx = H_cycle_native @ region_shape_operator @ x_prior_flat
+        aggregated_hx = observation_aggregation @ hourly_hx
+        result.late_temporal_diagnostics = {
+            "source_path": source_path,
+            "hourly_hx": np.asarray(hourly_hx, dtype=float),
+            "aggregated_hx": np.asarray(aggregated_hx, dtype=float),
+            "aggregated_y": np.asarray(y_cycle, dtype=float),
+            "summary": summarize_late_temporal_diagnostics(
+                hourly_hx=hourly_hx,
+                aggregated_hx=aggregated_hx,
+                aggregated_y=y_cycle,
+            ),
+        }
 
         # 10. Save cycle output
         save_cycle_output(result, cycle_idx, output_dir, config)
@@ -866,14 +858,6 @@ def aggregate_jacobian_for_cycle(H_cycle_native: np.ndarray, config: Dict) -> np
     """
     Aggregate native-cycle Jacobian to the current state space if needed.
     """
-    if config.get('use_raw_observation_operator', False):
-        if config.get('use_late_temporal_aggregation', False):
-            print("  Late temporal aggregation enabled; keeping hourly native response operator")
-        else:
-            print("  Experimental raw observation operator enabled; keeping native Jacobian")
-        print(f"  Cycle Jacobian shape: {H_cycle_native.shape}")
-        return H_cycle_native
-
     if not config.get('use_regional_aggregation', False):
         print(f"  Cycle Jacobian shape: {H_cycle_native.shape}")
         return H_cycle_native

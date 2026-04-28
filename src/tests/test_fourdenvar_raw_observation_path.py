@@ -17,18 +17,20 @@ from fourdenvar.late_temporal_aggregation import (
     aggregate_hourly_obs_to_cycle_space,
     build_cycle_observation_aggregation_matrix,
 )
+from fourdenvar.cycling_fourdenvar import build_late_temporal_cycle_operator
 from utils.regional_aggregation import aggregate_flux_to_regions
 
 
 StateVector = state_vector_module.StateVector
 
 
-def test_engine_run_uses_a_h_raw_s_path_for_cost_and_diagnostics(monkeypatch):
+def test_engine_run_uses_passed_effective_operator_for_cost_and_diagnostics(monkeypatch):
     captured = {}
 
     class FakeCostFunction:
         def __init__(self, H, y, R, B, x_b, **kwargs):
             captured["H"] = np.array(H, copy=True)
+            captured["R"] = np.array(R, copy=True)
             self.H = np.array(H, copy=True)
 
         def __call__(self, x):
@@ -59,51 +61,34 @@ def test_engine_run_uses_a_h_raw_s_path_for_cost_and_diagnostics(monkeypatch):
         time_coords=np.array(["2023-08-01T00:00:00"], dtype="datetime64[ns]"),
         grid_coords=np.array([(0.0, 0.0), (1.0, 0.0)], dtype=object),
     )
-    shape_operator = np.array(
+    effective_h = np.array(
         [
-            [0.75, 0.0],
-            [0.25, 0.0],
-            [0.0, 0.60],
-            [0.0, 0.40],
+            [2.5, 1.5],
+            [-1.0, 4.0],
         ]
     )
-    raw_observation_operator = np.array(
-        [
-            [1.0, 2.0, 0.0, 0.0],
-            [0.0, 1.0, 3.0, 0.0],
-            [0.0, 0.0, 1.0, 4.0],
-        ]
-    )
-    aggregation = np.array(
-        [
-            [1.0, 0.5, 0.0],
-            [0.0, 0.0, 1.0],
-        ]
-    )
-    expected_h = aggregation.dot(raw_observation_operator).dot(shape_operator)
     observations = np.array([5.0, -3.0])
+    observation_covariance = np.array([[2.0, 0.0], [0.0, 3.0]])
 
     engine = engine_module.FourDEnVarEngine(
         {
-            "use_raw_observation_operator": True,
-            "raw_observation_operator": raw_observation_operator,
-            "raw_observation_aggregation": aggregation,
-            "region_shape_operator": shape_operator,
+            "observation_operator_source_path": "hourly_native_response",
             "max_iterations": 1,
         }
     )
 
     result = engine.run(
         x_prior=x_prior,
-        H=np.zeros((2, 2)),
+        H=effective_h,
         y=observations,
-        R=np.eye(2),
+        R=observation_covariance,
         B_static=np.ones(2),
         B_flow=np.ones(2),
     )
 
-    np.testing.assert_allclose(captured["H"], expected_h)
-    expected_y = expected_h.dot(regional_state.reshape(-1))
+    np.testing.assert_allclose(captured["H"], effective_h)
+    np.testing.assert_allclose(captured["R"], observation_covariance)
+    expected_y = effective_h.dot(regional_state.reshape(-1))
     np.testing.assert_allclose(result.y_prior, expected_y)
     np.testing.assert_allclose(result.y_posterior, expected_y)
     np.testing.assert_allclose(result.x_final.flux, regional_state)
@@ -313,3 +298,54 @@ def test_build_cycle_observation_aggregation_matrix_rejects_nonpositive_hours():
             sub_daily_agg="3h",
             n_stations=1,
         )
+
+
+def test_build_late_temporal_cycle_operator_matches_manual_AHE():
+    h_hourly_native = np.array(
+        [
+            [[1.0, 2.0], [10.0, 20.0]],
+            [[3.0, 4.0], [30.0, 40.0]],
+            [[5.0, 6.0], [50.0, 60.0]],
+        ]
+    )
+    region_shape = np.eye(2)
+    aggregation = build_cycle_observation_aggregation_matrix(
+        obs_hours=[1, 2, 3],
+        sub_daily_agg="3h",
+        n_stations=2,
+        reduction="sum",
+    )
+
+    result = build_late_temporal_cycle_operator(
+        hourly_native_operator=h_hourly_native,
+        observation_aggregation=aggregation,
+        region_shape_operator=region_shape,
+    )
+
+    expected = np.array([[9.0, 12.0], [90.0, 120.0]])
+    np.testing.assert_allclose(result, expected)
+
+
+def test_build_late_temporal_cycle_operator_respects_nontrivial_region_shape():
+    h_hourly_native = np.array(
+        [
+            [[1.0, 0.0], [0.0, 1.0]],
+            [[1.0, 0.0], [0.0, 1.0]],
+            [[1.0, 0.0], [0.0, 1.0]],
+        ]
+    )
+    region_shape = np.array([[1.0], [2.0]])
+    aggregation = build_cycle_observation_aggregation_matrix(
+        obs_hours=[1, 2, 3],
+        sub_daily_agg="3h",
+        n_stations=2,
+        reduction="sum",
+    )
+
+    result = build_late_temporal_cycle_operator(
+        hourly_native_operator=h_hourly_native,
+        observation_aggregation=aggregation,
+        region_shape_operator=region_shape,
+    )
+
+    np.testing.assert_allclose(result, np.array([[3.0], [6.0]]))

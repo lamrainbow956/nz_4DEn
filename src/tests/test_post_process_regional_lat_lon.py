@@ -308,7 +308,7 @@ def test_regional_cycling_post_process_derives_observation_outputs_when_inputs_e
         shutil.rmtree(tmp_root)
 
 
-def test_rawobs_late_temporal_post_process_prefers_cycle_diagnostics_for_observation_outputs():
+def test_hourly_native_cycle_diagnostics_drive_observation_outputs_without_config_switches():
     tmp_root = Path.cwd() / "_codex_rawobs_diag_runtime"
     if tmp_root.exists():
         shutil.rmtree(tmp_root)
@@ -318,8 +318,6 @@ def test_rawobs_late_temporal_post_process_prefers_cycle_diagnostics_for_observa
         input_dir, output_dir, run_dir, config, times = _make_regional_runtime(tmp_root, biosynth_type="TestBio")
         config.update(
             {
-                "use_raw_observation_operator": True,
-                "use_late_temporal_aggregation": True,
                 "sub_daily_agg": "1h",
                 "window_length": 2,
                 "cycle_interval": 2,
@@ -345,6 +343,7 @@ def test_rawobs_late_temporal_post_process_prefers_cycle_diagnostics_for_observa
                 "y_obs": (["observation"], np.array([100.0, 200.0, 101.0, 201.0])),
                 "y_prior": (["observation"], np.array([1.0, 10.0, 2.0, 20.0])),
                 "y_posterior": (["observation"], np.array([3.0, 30.0, 4.0, 40.0])),
+                "late_temporal_source_path": ([], "hourly_native_response"),
             }
         ).to_netcdf(cycle_dir / "diagnostics.nc")
 

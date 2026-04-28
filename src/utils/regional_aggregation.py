@@ -24,16 +24,13 @@ def resolve_flux_aggregation_method(config: dict) -> str:
     """
     Resolve regional flux semantics for the current run.
 
-    The experimental raw-observation path uses a sum-preserving regional state so
-    that the same spatial shape operator S can expand the state back to the
-    native grid without changing the regional total. Existing configs keep their
-    current behavior unless they explicitly opt in.
+    FourDEnVar now uses an hourly-native-response path with a sum-preserving
+    regional state by default so the same spatial shape operator S can expand
+    the state back to the native grid without changing the regional total.
     """
     if 'flux_aggregation_method' in config:
         return config['flux_aggregation_method']
-    if config.get('use_raw_observation_operator', False):
-        return 'sum'
-    return 'mean'
+    return 'sum'
 
 
 def resolve_flux_redistribution_method(config: dict) -> str:

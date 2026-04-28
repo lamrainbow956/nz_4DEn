@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import xarray as xr
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
@@ -223,7 +224,6 @@ def test_cycling_fourdenvar_late_temporal_aggregation_builds_aggregated_operator
     config = {
         "name": "test_2023_08",
         "use_regional_aggregation": True,
-        "use_late_temporal_aggregation": True,
         "sub_daily_agg": "3h",
         "window_length": 3,
         "cycle_interval": 3,
@@ -272,109 +272,39 @@ def test_cycling_fourdenvar_late_temporal_aggregation_builds_aggregated_operator
     assert len(results) == 1
 
 
-def test_cycling_fourdenvar_raw_observation_control_path_labels_compressed_source(monkeypatch):
-    captured = {}
-    root = Path("E:/CARBON-NZ/tests/.tmp") / f"cycling-raw-control-{uuid.uuid4().hex}"
+def test_cycling_fourdenvar_rejects_deprecated_runtime_switches():
+    root = Path("E:/CARBON-NZ/tests/.tmp") / f"cycling-deprecated-switches-{uuid.uuid4().hex}"
     root.mkdir(parents=True)
-
-    class FakeDataset:
-        sizes = {"obs_time": 3, "station": 2, "time": 3, "grid": 2}
-
-        def close(self):
-            return None
-
-    class FakeEngine:
-        def __init__(self, config):
-            captured["envar_config"] = dict(config)
-
-        def run(self, x_prior, H, y, R, B_static, B_flow, bias_models=None):
-            return SimpleNamespace(
-                x_final=x_prior,
-                n_iterations=0,
-                J_history=np.array([0.0]),
-                J_prior=0.0,
-                J_posterior=0.0,
-                y_obs=np.array(y, copy=True),
-                y_prior=np.zeros_like(y, dtype=float),
-                y_posterior=np.zeros_like(y, dtype=float),
-            )
-
-    monkeypatch.setattr(cycling, "generate_jacobian_if_needed", lambda config, year, month: None)
-    monkeypatch.setattr(cycling, "get_n_grid_from_jacobian", lambda config: 1)
-    monkeypatch.setattr(cycling, "get_native_jacobian_grid_count", lambda config: 2)
-    monkeypatch.setattr(cycling, "get_jacobian_start_date", lambda config: np.datetime64("2023-08-01T00:00:00"))
-    monkeypatch.setattr(cycling, "sync_window_length_with_jacobian", lambda config: config)
-    monkeypatch.setattr(cycling, "get_n_time_steps", lambda config: 3)
-    monkeypatch.setattr(cycling, "resolve_jacobian_path", lambda config: "fake_jacobian.nc")
-    monkeypatch.setattr(cycling.xr, "open_dataset", lambda path: FakeDataset())
-    monkeypatch.setattr(cycling, "validate_jacobian_semantics", lambda jac, config, expected_obs_steps: None)
-    monkeypatch.setattr(
-        cycling,
-        "get_regional_aggregation_config",
-        lambda config: (1, {0: np.array([0, 1], dtype=int)}, {0: 1.0}),
-    )
-    monkeypatch.setattr(cycling, "load_native_region_ids_from_region_map_file", lambda config: [0, 1])
-    monkeypatch.setattr(
-        cycling,
-        "load_all_observations",
-        lambda config: (
-            np.zeros((3, 2, 1, 2), dtype=float),
-            np.array([1.0, 10.0, 2.0, 20.0, 3.0, 30.0], dtype=float),
-            np.eye(6),
-        ),
-    )
-    monkeypatch.setattr(
-        cycling,
-        "build_cycle_prior",
-        lambda cycle_hours, config: StateVector(
-            flux=np.array([[0.0]], dtype=float),
-            time_coords=np.array([np.datetime64("2023-08-01T00:00:00")]),
-            grid_coords=np.array([(0.0, 0.0)], dtype=object),
-        ),
-    )
-    monkeypatch.setattr(cycling, "build_observation_error_covariance", lambda n_obs, config: np.eye(n_obs))
-    monkeypatch.setattr(
-        cycling,
-        "build_background_error_covariance",
-        lambda x_prior, config: (np.eye(x_prior.flux.size), np.eye(x_prior.flux.size)),
-    )
-    monkeypatch.setattr(
-        cycling,
-        "build_region_shape_operator_for_cycle",
-        lambda cycle_hours, config: np.array([[1.0], [2.0]], dtype=float),
-    )
-    monkeypatch.setattr(cycling, "save_cycle_output", lambda *args, **kwargs: None)
-    monkeypatch.setattr(cycling, "save_prior_flux_for_post_process", lambda config, output_dir: None)
-    monkeypatch.setattr(cycling, "FourDEnVarEngine", FakeEngine)
-
     config = {
         "name": "test_2023_08",
         "use_regional_aggregation": True,
         "use_raw_observation_operator": True,
-        "use_late_temporal_aggregation": False,
         "sub_daily_agg": "3h",
         "window_length": 3,
         "cycle_interval": 3,
         "stations": ["A", "B"],
         "n_regions": 1,
-        "localization_cutoff": 100.0,
-        "temporal_corr_len": 6.0,
-        "hybrid_alpha": 0.5,
-        "max_iterations": 1,
-        "optimization_tol": 1e-6,
-        "optimizer_method": "trust-constr",
     }
 
     try:
-        cycling.cycling_fourdenvar(config, str(root))
+        with pytest.raises(ValueError, match="deprecated runtime switch"):
+            cycling.cycling_fourdenvar(config, str(root))
+
+        config = {
+            "name": "test_2023_08",
+            "use_regional_aggregation": True,
+            "use_late_temporal_aggregation": True,
+            "sub_daily_agg": "3h",
+            "window_length": 3,
+            "cycle_interval": 3,
+            "stations": ["A", "B"],
+            "n_regions": 1,
+        }
+
+        with pytest.raises(ValueError, match="deprecated runtime switch"):
+            cycling.cycling_fourdenvar(config, str(root))
     finally:
         shutil.rmtree(root, ignore_errors=True)
-
-    assert captured["envar_config"]["use_raw_observation_operator"] is True
-    assert (
-        captured["envar_config"]["observation_operator_source_path"]
-        == "compressed_jacobian_file"
-    )
 
 
 def test_summarize_late_temporal_diagnostics_reports_rmse():

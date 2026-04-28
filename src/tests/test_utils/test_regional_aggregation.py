@@ -260,7 +260,7 @@ class TestRegionalAggregationConfig:
 class TestRegionalRedistribution:
     """Test stable redistribution from regions back to grid space."""
 
-    def test_resolve_flux_redistribution_method_defaults_to_mean_for_native_region_rawobs(self):
+    def test_resolve_flux_redistribution_method_defaults_to_mean_for_native_region_maps(self):
         root = os.path.join("E:/CARBON-NZ/tests/.tmp", "regional-redistribution-method")
         if os.path.exists(root):
             import shutil
@@ -286,7 +286,6 @@ class TestRegionalRedistribution:
             {
                 "input_dir": root,
                 "region_map_file": region_map_path,
-                "use_raw_observation_operator": True,
                 "flux_aggregation_method": "sum",
             }
         )

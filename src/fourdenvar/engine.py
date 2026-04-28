@@ -31,7 +31,6 @@ class FourDEnVarResult:
     y_prior: np.ndarray = None    # 先验等效观测 H*x_prior (n_obs,)
     y_posterior: np.ndarray = None  # 后验等效观测 H*x_posterior (n_obs,)
 
-
 class FourDEnVarEngine:
     """
     4DEnVar 同化引擎
@@ -93,6 +92,8 @@ class FourDEnVarEngine:
         Returns:
             result: FourDEnVarResult
         """
+        H = np.asarray(H, dtype=float)
+
         # Get state dimension from B matrices
         if B_static.ndim == 1:
             n_state = len(B_static)

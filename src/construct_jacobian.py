@@ -16,16 +16,14 @@ from data.obs_preprocessor import ObsPreprocessor
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
-def validate_raw_observation_operator_config(config):
+def validate_hourly_native_response_config(config):
     """
-    Validate the experimental raw-observation path requirements.
+    Validate the hourly-native-response runtime requirements.
     """
-    if not config.get('use_raw_observation_operator', False):
-        return
     if not config.get('use_regional_aggregation', False):
-        raise ValueError("Raw observation operator requires regional aggregation to define S")
+        return
     if config.get('n_regions') is None:
-        raise ValueError("Raw observation operator requires config['n_regions']")
+        raise ValueError("Hourly native response requires config['n_regions']")
 
 
 def resolve_jacobian_path(config):
@@ -47,7 +45,7 @@ def validate_jacobian_semantics(jac, config, expected_obs_steps):
     """
     Validate the Jacobian dimensions against the active cycling configuration.
     """
-    validate_raw_observation_operator_config(config)
+    validate_hourly_native_response_config(config)
     if 'obs_time' not in jac.sizes:
         raise ValueError("Jacobian missing obs_time dimension")
     if jac.sizes['obs_time'] != expected_obs_steps:
