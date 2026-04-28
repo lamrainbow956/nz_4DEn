@@ -138,5 +138,12 @@ Treat `8x` as a stress-test upper bound only.
 - Command: `python scripts/compare_dilution_compression.py --config config/config_fourdenvar_grid3_small_osse_2023_08_tunedB_corr_s500_b4_priorcov_rawobs.yml --cycle 1`
 - Outputs: `results/dilution_comparison_cycle001_s500_b4_priorcov.json`, `results/dilution_comparison_cycle001_s500_b4_priorcov.nc`, `results/dilution_comparison_cycle001_s500_b4_priorcov.png`
 - Result: spatial compression is negligible for this cycle (`raw_vs_space` RMSE `6.2e-17`), while temporal compression dominates the Hx error (`raw_vs_time` RMSE `2.424`, max abs diff `4.838`).
+
+Late temporal aggregation validation on `config_fourdenvar_grid3_small_osse_2023_08_tunedB_corr_s500_b4_priorcov_rawobs.yml`:
+- `use_late_temporal_aggregation: true` now runs end-to-end through `41` cycles with exit code `0`.
+- The cycling observation-operator source is now explicitly `hourly_native_response` in `cycle_001/diagnostics.nc`; the old `compressed_jacobian_file` path remains the control path.
+- Cycle diagnostics now persist `late_temporal_hourly_hx`, `late_temporal_aggregated_hx`, and `late_temporal_aggregated_y` so the real assimilation path records `A H_hourly E` behavior directly.
+- The offline `compare_dilution_compression.py` statistics remain essentially unchanged (`raw_vs_time` RMSE still about `2.424`) because that script intentionally measures the old pre-compressed dilution/Jacobian chain itself, not the new cycling path.
+- Prior-flux time averaging has intentionally not yet been changed; the current fix isolates only the Jacobian/dilution-side temporal compression error.
 - Combined space+time compression is effectively the same as temporal compression alone (`raw_vs_space_time` RMSE `2.425`), so the error is time-driven rather than space-driven.
 - Interpretation: the compression error is assimilation-relevant, not negligible, because it is comparable to or larger than the raw Hx magnitude in both `HXW` and `YC`.

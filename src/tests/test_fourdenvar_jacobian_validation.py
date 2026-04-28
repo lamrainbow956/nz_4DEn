@@ -3,6 +3,7 @@ import os
 import sys
 import types
 
+import numpy as np
 import pytest
 import xarray as xr
 
@@ -65,3 +66,63 @@ def test_validate_jacobian_semantics_rejects_window_length_mismatch():
             },
             expected_obs_steps=248,
         )
+
+
+def test_build_hourly_native_response_for_cycle_preserves_hourly_time_axis():
+    construct_jacobian = _install_construct_jacobian_stubs()
+    dilution = xr.DataArray(
+        np.ones((1, 2, 6, 3)),
+        dims=("obs_time", "station", "time", "grid"),
+        coords={
+            "obs_time": [np.datetime64("2023-08-01T00:00:00")],
+            "station": ["HXW", "YC"],
+            "time": np.arange(6),
+            "grid": np.arange(3),
+        },
+        name="dilution",
+    )
+
+    out = construct_jacobian.build_hourly_native_response_for_cycle(dilution)
+    assert out.shape == (1, 2, 6, 3)
+
+
+def test_build_hourly_native_response_for_cycle_accepts_dataset():
+    construct_jacobian = _install_construct_jacobian_stubs()
+    dilution = xr.Dataset(
+        {
+            "dilution": (
+                ("obs_time", "station", "time", "grid"),
+                np.ones((1, 2, 4, 2)),
+            )
+        },
+        coords={
+            "obs_time": [np.datetime64("2023-08-01T00:00:00")],
+            "station": ["HXW", "YC"],
+            "time": np.arange(4),
+            "grid": np.arange(2),
+        },
+    )
+
+    out = construct_jacobian.build_hourly_native_response_for_cycle(dilution)
+    assert out.shape == (1, 2, 4, 2)
+
+
+def test_build_hourly_native_response_for_cycle_fills_nan_with_zero():
+    construct_jacobian = _install_construct_jacobian_stubs()
+    dilution = xr.DataArray(
+        np.array([[[[1.0, np.nan], [np.nan, 4.0]]]]),
+        dims=("obs_time", "station", "time", "grid"),
+        coords={
+            "obs_time": [np.datetime64("2023-08-01T00:00:00")],
+            "station": ["HXW"],
+            "time": np.arange(2),
+            "grid": np.arange(2),
+        },
+        name="dilution",
+    )
+
+    out = construct_jacobian.build_hourly_native_response_for_cycle(dilution)
+    np.testing.assert_allclose(
+        out.values,
+        np.array([[[[1.0, 0.0], [0.0, 4.0]]]]),
+    )

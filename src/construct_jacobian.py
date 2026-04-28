@@ -16,6 +16,18 @@ from data.obs_preprocessor import ObsPreprocessor
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
+def validate_raw_observation_operator_config(config):
+    """
+    Validate the experimental raw-observation path requirements.
+    """
+    if not config.get('use_raw_observation_operator', False):
+        return
+    if not config.get('use_regional_aggregation', False):
+        raise ValueError("Raw observation operator requires regional aggregation to define S")
+    if config.get('n_regions') is None:
+        raise ValueError("Raw observation operator requires config['n_regions']")
+
+
 def resolve_jacobian_path(config):
     """
     Resolve the configured Jacobian path.
@@ -35,6 +47,7 @@ def validate_jacobian_semantics(jac, config, expected_obs_steps):
     """
     Validate the Jacobian dimensions against the active cycling configuration.
     """
+    validate_raw_observation_operator_config(config)
     if 'obs_time' not in jac.sizes:
         raise ValueError("Jacobian missing obs_time dimension")
     if jac.sizes['obs_time'] != expected_obs_steps:
@@ -158,6 +171,26 @@ def calc_jacobian_element(obs_time, config, grid):
     dilution = dilution.assign_coords(time=('time', range(1, len(dilution['time']) + 1)))
     dilution = dilution.transpose('obs_time', 'grid', 'time', 'station').fillna(0)
     return dilution
+
+
+def build_hourly_native_response_for_cycle(dilution):
+    """
+    Preserve hourly native response before temporal aggregation.
+
+    This helper provides the narrow call boundary needed by the late temporal
+    aggregation path: cycling can consume hourly native response directly,
+    without changing the existing pre-aggregated Jacobian construction path.
+    """
+    if isinstance(dilution, xr.Dataset):
+        if 'dilution' in dilution.data_vars:
+            response = dilution['dilution']
+        else:
+            response = list(dilution.data_vars.values())[0]
+    else:
+        response = dilution
+
+    response = response.fillna(0)
+    return response.transpose('obs_time', 'station', 'time', 'grid')
 
 
 def validate_jacobian_dimensions(config, expected_n_regions=None, expected_n_time_steps=None):
