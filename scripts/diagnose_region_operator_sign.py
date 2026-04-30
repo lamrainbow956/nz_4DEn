@@ -171,12 +171,106 @@ def _find_region_dim(data_array) -> str:
     )
 
 
-def _mean_region_flux(path: Path) -> np.ndarray:
+def _resolve_grid_path(config: dict) -> Path:
+    grid_file = config.get("grid_file")
+    if not grid_file:
+        raise ValueError("Spatial flux products require config['grid_file'] for regional aggregation")
+    grid_path = Path(grid_file)
+    if grid_path.is_absolute():
+        return grid_path
+    return Path(config.get("input_dir", ".")) / "grid" / grid_path
+
+
+def _resolve_region_map_path(config: dict) -> Path | None:
+    region_map_file = config.get("region_map_file")
+    if not region_map_file:
+        return None
+    region_map_path = Path(region_map_file)
+    if region_map_path.is_absolute():
+        return region_map_path
+    workflow_candidate = Path(config.get("workflow_dir", ".")) / region_map_path
+    if workflow_candidate.exists():
+        return workflow_candidate
+    return Path(config.get("input_dir", ".")) / region_map_path
+
+
+def _load_target_region_members(config: dict, native_region_ids: np.ndarray) -> list[list[int]]:
+    import json
+
+    native_region_ids = np.asarray(native_region_ids, dtype=int)
+    region_map_path = _resolve_region_map_path(config)
+    if region_map_path is None or not region_map_path.exists():
+        return [[int(region_id)] for region_id in sorted(native_region_ids)]
+
+    with region_map_path.open("r", encoding="utf-8") as handle:
+        region_data = json.load(handle)
+    region_map = region_data.get("region_map", {})
+    if not region_map:
+        return [[int(region_id)] for region_id in sorted(native_region_ids)]
+
+    declared_index_space = str(region_data.get("index_space", "")).strip().lower()
+    max_member = max(int(member) for members in region_map.values() for member in members)
+    if declared_index_space == "native_region" or max_member <= int(np.max(native_region_ids)):
+        return [[int(member) for member in region_map[str(region_id)]] for region_id in sorted(map(int, region_map))]
+    raise ValueError(
+        f"Unsupported region_map_file for spatial flux aggregation: {region_map_path}. "
+        "Expected native_region members."
+    )
+
+
+def _aggregate_spatial_flux_to_regions(data_array, config: dict) -> np.ndarray:
+    import xarray as xr
+
+    if config is None:
+        raise ValueError(
+            f"Spatial flux product {data_array.dims} needs config for grid_file/region_map_file aggregation"
+        )
+    if "lat" not in data_array.dims or "lon" not in data_array.dims:
+        raise ValueError(f"Expected lat/lon spatial dimensions, got {data_array.dims}")
+
+    grid_path = _resolve_grid_path(config)
+    if not grid_path.exists():
+        raise FileNotFoundError(f"Grid file not found for spatial aggregation: {grid_path}")
+
+    with xr.open_dataset(grid_path) as grid:
+        if "regidx" not in grid:
+            raise ValueError(f"Grid file lacks regidx variable: {grid_path}")
+        regidx = np.asarray(grid["regidx"].values)
+        land = np.asarray(grid["land"].values) == 1 if "land" in grid else np.isfinite(regidx)
+
+    spatial = data_array.transpose(..., "lat", "lon")
+    values = np.asarray(spatial.values, dtype=float).reshape((-1, spatial.sizes["lat"], spatial.sizes["lon"]))
+    if values.shape[1:] != regidx.shape:
+        raise ValueError(
+            f"Flux spatial shape {values.shape[1:]} does not match grid regidx shape {regidx.shape}"
+        )
+
+    native_region_ids = np.unique(regidx[np.isfinite(regidx) & land]).astype(int)
+    target_members = _load_target_region_members(config, native_region_ids)
+    method = str(config.get("flux_aggregation_method", "sum")).lower()
+    regional = np.zeros((values.shape[0], len(target_members)), dtype=float)
+    for idx, members in enumerate(target_members):
+        mask = np.isin(regidx, members) & land
+        if not np.any(mask):
+            regional[:, idx] = np.nan
+        elif method == "mean":
+            regional[:, idx] = np.nanmean(values[:, mask], axis=1)
+        elif method == "sum":
+            regional[:, idx] = np.nansum(values[:, mask], axis=1)
+        else:
+            raise ValueError(f"Unsupported flux_aggregation_method: {method}")
+    return np.nanmean(regional, axis=0)
+
+
+def _mean_region_flux(path: Path, config: dict | None = None) -> np.ndarray:
     import xarray as xr
 
     with xr.open_dataset(path) as dataset:
         data_array = _data_var(dataset)
-        region_dim = _find_region_dim(data_array)
+        try:
+            region_dim = _find_region_dim(data_array)
+        except ValueError:
+            return _aggregate_spatial_flux_to_regions(data_array, config)
         non_region_dims = [dim for dim in data_array.dims if dim != region_dim]
         if non_region_dims:
             data_array = data_array.mean(dim=non_region_dims, skipna=True)
@@ -207,11 +301,11 @@ def discover_increment_inputs(result_dir: Path) -> tuple[Path, Path, Path]:
     return resolved["prior"], resolved["true"], resolved["posterior"]
 
 
-def load_region_increments(result_dir: Path) -> tuple[np.ndarray, np.ndarray]:
+def load_region_increments(result_dir: Path, config: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     prior_path, true_path, posterior_path = discover_increment_inputs(result_dir)
-    prior = _mean_region_flux(prior_path)
-    truth = _mean_region_flux(true_path)
-    posterior = _mean_region_flux(posterior_path)
+    prior = _mean_region_flux(prior_path, config)
+    truth = _mean_region_flux(true_path, config)
+    posterior = _mean_region_flux(posterior_path, config)
     if prior.shape != truth.shape or prior.shape != posterior.shape:
         raise ValueError(
             "Prior, truth, and posterior regional flux products must have matching shapes: "
@@ -250,35 +344,63 @@ def load_saved_operator_sensitivity(result_dir: Path, n_regions: int) -> np.ndar
 def compute_operator_sensitivity_from_runtime_path(config: dict, n_regions: int) -> np.ndarray:
     from fourdenvar.cycling_fourdenvar import (
         build_late_temporal_cycle_operator,
-        build_cycle_prior_native,
+        build_cycle_prior,
+        build_native_state_flux_for_cycle,
         build_region_shape_operator_for_cycle,
         compute_cycle_hours,
+        extract_native_jacobian_for_cycle,
         get_jacobian_start_date,
         get_n_time_steps,
     )
     from fourdenvar.hourly_native_response import build_hourly_native_response_source_for_cycle
     from fourdenvar.late_temporal_aggregation import build_cycle_observation_aggregation_matrix
+    from utils.regional_aggregation import get_regional_aggregation_config
+
+    if config.get("region_map") is None:
+        loaded_n_regions, region_map, region_areas = get_regional_aggregation_config(config)
+        config["n_regions"] = loaded_n_regions
+        config["region_map"] = region_map
+        config["region_areas"] = region_areas
 
     n_time_steps = get_n_time_steps(config)
     cycle_hours = compute_cycle_hours(int(config.get("diagnostic_cycle", 1)), config, n_time_steps)
-    x_prior_native = build_cycle_prior_native(cycle_hours, config)
+    x_prior = build_cycle_prior(cycle_hours, config)
     shape_operator = build_region_shape_operator_for_cycle(cycle_hours, config)
     n_state_cols = shape_operator.shape[1]
+    native_state_flux = build_native_state_flux_for_cycle(
+        x_prior=x_prior,
+        cycle_hours=cycle_hours,
+        config=config,
+        region_shape_operator=shape_operator,
+    )
     hourly_operator = build_hourly_native_response_source_for_cycle(
         config=config,
         cycle_hours=cycle_hours,
         jacobian_start_date=get_jacobian_start_date(config),
-        native_state_flux=x_prior_native.flux,
-        state_times=np.asarray(x_prior_native.time_coords, dtype="datetime64[ns]"),
+        native_state_flux=native_state_flux,
+        state_times=np.asarray(x_prior.time_coords, dtype="datetime64[ns]"),
         dilution_dir=config.get("dilution_dir"),
     )
-    n_hourly_obs = np.asarray(hourly_operator).shape[0]
-    n_stations = np.asarray(hourly_operator).shape[1] if np.asarray(hourly_operator).ndim >= 3 else 1
+    hourly_operator = np.asarray(hourly_operator, dtype=float)
+    h_full_hourly = np.zeros(
+        (
+            max(cycle_hours),
+            hourly_operator.shape[1],
+            hourly_operator.shape[2],
+            hourly_operator.shape[3],
+        ),
+        dtype=float,
+    )
+    for obs_idx, cycle_hour in enumerate(cycle_hours):
+        h_full_hourly[cycle_hour - 1, :, :, :] = hourly_operator[obs_idx]
+    hourly_operator = extract_native_jacobian_for_cycle(h_full_hourly, cycle_hours, config)
+    n_hourly_obs = len(cycle_hours)
+    n_stations = hourly_operator.shape[0] // n_hourly_obs
     observation_aggregation = build_cycle_observation_aggregation_matrix(
         obs_hours=cycle_hours[:n_hourly_obs],
         sub_daily_agg=config.get("sub_daily_agg", config.get("obs_agg", "3h")),
         n_stations=n_stations,
-        reduction=config.get("obs_aggregation_reduction", "mean"),
+        reduction=config.get("obs_aggregation_reduction", "sum"),
     )
     operator = build_late_temporal_cycle_operator(
         hourly_operator,
@@ -345,7 +467,7 @@ def write_summary_png(summary: dict, path: Path) -> None:
 
 def run_diagnostic(config_path: Path, result_dir: Path) -> dict:
     config = load_config(config_path)
-    truth_increment, posterior_increment = load_region_increments(result_dir)
+    truth_increment, posterior_increment = load_region_increments(result_dir, config)
     region_names = load_region_names(config, truth_increment.size)
     sensitivity = compute_operator_sensitivity(config, result_dir, truth_increment.size)
     summary = summarize_region_signs(

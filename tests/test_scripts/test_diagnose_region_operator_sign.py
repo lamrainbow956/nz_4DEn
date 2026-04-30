@@ -102,3 +102,52 @@ def test_mean_region_flux_averages_region_time_layout():
         np.testing.assert_allclose(_mean_region_flux(path), np.array([2.0, 4.0]))
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_mean_region_flux_aggregates_lat_lon_with_native_region_map():
+    root = _make_test_dir()
+    try:
+        flux_path = root / "spatial_flux.nc"
+        grid_dir = root / "grid"
+        grid_dir.mkdir()
+        grid_path = grid_dir / "grid.nc"
+        region_map_path = root / "region_map.json"
+
+        xr.Dataset(
+            {
+                "NEE": (
+                    ("time", "lat", "lon"),
+                    np.array(
+                        [
+                            [[1.0, 2.0], [10.0, 20.0]],
+                            [[3.0, 4.0], [30.0, 40.0]],
+                        ]
+                    ),
+                )
+            },
+            coords={"time": [0, 1], "lat": [1.0, 2.0], "lon": [10.0, 20.0]},
+        ).to_netcdf(flux_path)
+
+        xr.Dataset(
+            {
+                "regidx": (("lat", "lon"), np.array([[0.0, 1.0], [2.0, 3.0]])),
+                "land": (("lat", "lon"), np.ones((2, 2), dtype=int)),
+            },
+            coords={"lat": [1.0, 2.0], "lon": [10.0, 20.0]},
+        ).to_netcdf(grid_path)
+
+        region_map_path.write_text(
+            '{"index_space": "native_region", "region_map": {"0": [0, 1], "1": [2, 3]}}',
+            encoding="utf-8",
+        )
+
+        config = {
+            "input_dir": str(root),
+            "grid_file": "grid.nc",
+            "region_map_file": str(region_map_path),
+            "flux_aggregation_method": "sum",
+        }
+
+        np.testing.assert_allclose(_mean_region_flux(flux_path, config), np.array([5.0, 50.0]))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)

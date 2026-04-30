@@ -125,10 +125,12 @@ def test_compute_projected_truth_by_cycle_defaults_observation_aggregation_reduc
         monkeypatch.setattr(cycling_fourdenvar, "compute_cycle_hours", lambda cycle_idx, config, n_time_steps: np.array([0, 1]))
         monkeypatch.setattr(
             cycling_fourdenvar,
-            "build_cycle_prior_native",
-            lambda cycle_hours, config: SimpleNamespace(flux=np.array([0.0]), time_coords=np.arange(len(cycle_hours))),
+            "build_cycle_prior",
+            lambda cycle_hours, config: SimpleNamespace(flux=np.array([[1.0]]), time_coords=np.arange(len(cycle_hours))),
         )
+        monkeypatch.setattr(cycling_fourdenvar, "build_native_state_flux_for_cycle", lambda **kwargs: np.ones((1, 1)))
         monkeypatch.setattr(cycling_fourdenvar, "build_region_shape_operator_for_cycle", lambda cycle_hours, config: np.eye(1))
+        monkeypatch.setattr(cycling_fourdenvar, "extract_native_jacobian_for_cycle", lambda h_full, cycle_hours, config: np.ones((2, 1)))
         monkeypatch.setattr(cycling_fourdenvar, "get_jacobian_start_date", lambda config: np.datetime64("2020-01-01"))
         monkeypatch.setattr(
             cycling_fourdenvar,
@@ -138,7 +140,7 @@ def test_compute_projected_truth_by_cycle_defaults_observation_aggregation_reduc
         monkeypatch.setattr(
             hourly_native_response,
             "build_hourly_native_response_source_for_cycle",
-            lambda **kwargs: np.ones((2, 1, 1)),
+            lambda **kwargs: np.ones((2, 1, 1, 1)),
         )
 
         def fake_aggregation(obs_hours, sub_daily_agg, n_stations, reduction):
@@ -218,6 +220,7 @@ def test_run_diagnostic_reports_station_and_cycle_metrics_for_true_and_observed_
             return (
                 np.array([1.0, 2.5, 2.5, 5.0]),
                 np.array(["A", "A", "B", "B"], dtype=object),
+                np.arange(4).astype(str),
                 np.array(["cycle_001", "cycle_001", "cycle_002", "cycle_002"], dtype=object),
             )
 
@@ -270,6 +273,7 @@ def test_run_diagnostic_rejects_observation_length_mismatches(monkeypatch):
             lambda config, run_dir_arg: (
                 np.array([1.0, 2.0, 3.0]),
                 np.array(["A", "A", "B"], dtype=object),
+                np.arange(3).astype(str),
                 np.array(["cycle_001", "cycle_001", "cycle_001"], dtype=object),
             ),
         )
