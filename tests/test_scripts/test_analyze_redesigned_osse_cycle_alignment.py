@@ -9,6 +9,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from analyze_redesigned_osse_cycle_alignment import (
+    compute_cycle_alignment_from_fluxes,
     compute_cycle_alignment_metrics,
     regionalize_flux,
     summarize_alignment,
@@ -30,6 +31,27 @@ def test_compute_cycle_alignment_metrics_reports_observation_and_flux_direction(
     assert metrics["flux_cosine"] == 0.0
     assert metrics["flux_sign_match_fraction"] == 0.5
     assert metrics["n_flux_pairs"] == 2
+
+
+def test_compute_cycle_alignment_from_fluxes_uses_runtime_prior():
+    y_obs = np.array([1.0])
+    y_prior = np.array([0.0])
+    y_post = np.array([0.5])
+    runtime_prior = np.array([[1.0, 1.0]])
+    truth = np.array([[2.0, 1.0]])
+    posterior = np.array([[1.5, 1.0]])
+
+    metrics = compute_cycle_alignment_from_fluxes(
+        y_obs,
+        y_prior,
+        y_post,
+        runtime_prior,
+        truth,
+        posterior,
+    )
+
+    assert metrics["flux_cosine"] == 1.0
+    assert metrics["flux_sign_match_fraction"] == 1.0
 
 
 def test_summarize_alignment_counts_good_obs_bad_flux_cycles():

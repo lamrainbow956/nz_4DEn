@@ -71,6 +71,18 @@ def compute_cycle_alignment_metrics(y_obs, y_prior, y_post, truth_increment, pos
     }
 
 
+def compute_cycle_alignment_from_fluxes(y_obs, y_prior, y_post, prior_flux, truth_flux, posterior_flux):
+    truth_increment = np.asarray(truth_flux, dtype=float) - np.asarray(prior_flux, dtype=float)
+    posterior_increment = np.asarray(posterior_flux, dtype=float) - np.asarray(prior_flux, dtype=float)
+    return compute_cycle_alignment_metrics(
+        y_obs,
+        y_prior,
+        y_post,
+        truth_increment,
+        posterior_increment,
+    )
+
+
 def summarize_alignment(cycles):
     cycles = list(cycles)
     n_bad = sum(
@@ -184,32 +196,62 @@ def _cycle_truth_increment(cycle_flux, truth_regional, prior_regional):
 def analyze_result_dir(result_dir, config=None):
     result_dir = Path(result_dir)
     config = ensure_region_map(config or {})
-    with load_grid(config) as grid:
-        prior_regional = regionalize_flux(_load_first_var(result_dir / "prior_flux_reg.nc", ("NEE", "flux")), config, grid)
-        truth_regional = regionalize_flux(_load_first_var(result_dir / "true_flux_reg.nc", ("NEE", "flux")), config, grid)
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    src_dir = repo_root / "src"
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    from fourdenvar.cycling_fourdenvar import (
+        build_cycle_prior,
+        build_cycle_prior_from_posterior,
+        compute_cycle_hours,
+        get_n_time_steps,
+    )
+
+    truth_config = dict(config)
+    truth_config["prior_flux"] = truth_config["true_flux_path"]
+    truth_config["flux_scale"] = 1.0
+
     cycle_summaries = []
+    previous_posterior = None
     for cycle_dir in sorted(result_dir.glob("cycle_*")):
         diag_path = cycle_dir / "diagnostics.nc"
         post_path = cycle_dir / "posterior_flux.nc"
         if not diag_path.exists() or not post_path.exists():
             continue
+        try:
+            cycle_idx = int(cycle_dir.name.split("_")[-1])
+        except ValueError:
+            continue
+        cycle_hours = compute_cycle_hours(cycle_idx, config, get_n_time_steps(config))
         with xr.open_dataset(diag_path) as diag:
             y_obs = diag["y_obs"].values
             y_prior = diag["y_prior"].values
             y_post = diag["y_posterior"].values
         post_flux = _load_first_var(post_path, ("NEE", "flux"))
-        truth_increment = _cycle_truth_increment(post_flux, truth_regional, prior_regional)
-        prior_cycle = prior_regional.sel(time=post_flux["time"].values, method="nearest").transpose(*post_flux.dims)
-        posterior_increment = np.asarray((post_flux - prior_cycle).values, dtype=float)
-        metrics = compute_cycle_alignment_metrics(
+
+        if previous_posterior is None:
+            x_prior = build_cycle_prior(cycle_hours, config)
+        else:
+            x_prior = build_cycle_prior_from_posterior(cycle_hours, previous_posterior, config)
+        x_truth = build_cycle_prior(cycle_hours, truth_config)
+        posterior_values = np.asarray(post_flux.transpose("time", "grid").values, dtype=float)
+        metrics = compute_cycle_alignment_from_fluxes(
             y_obs,
             y_prior,
             y_post,
-            truth_increment,
-            posterior_increment,
+            x_prior.flux,
+            x_truth.flux,
+            posterior_values,
         )
         metrics["cycle"] = cycle_dir.name
         cycle_summaries.append(metrics)
+        previous_posterior = {
+            "flux": posterior_values.copy(),
+            "cycle_hours": cycle_hours,
+            "time_coords": np.asarray(post_flux["time"].values).copy(),
+        }
     return {"summary": summarize_alignment(cycle_summaries), "cycles": cycle_summaries}
 
 
