@@ -71,6 +71,47 @@ def compute_sign_convention_metrics(innovation, h_delta_truth, h_delta_posterior
     }
 
 
+def _mean_metric(items, key):
+    values = [item.get(key) for item in items if item.get(key) is not None]
+    if not values:
+        return None
+    return _json_float(np.mean(values))
+
+
+def summarize_sign_convention_cycles(cycles):
+    cycles = list(cycles)
+    n_both_align = sum(
+        1
+        for item in cycles
+        if item.get("truth_vs_innovation_cosine") is not None
+        and item.get("posterior_vs_innovation_cosine") is not None
+        and item["truth_vs_innovation_cosine"] > 0.0
+        and item["posterior_vs_innovation_cosine"] > 0.0
+    )
+    n_truth_better = sum(
+        1
+        for item in cycles
+        if item.get("h_delta_truth_rmse_vs_innovation") is not None
+        and item.get("h_delta_neg_truth_rmse_vs_innovation") is not None
+        and item["h_delta_truth_rmse_vs_innovation"] < item["h_delta_neg_truth_rmse_vs_innovation"]
+    )
+    return {
+        "n_cycles": len(cycles),
+        "n_truth_and_posterior_both_align_innovation": int(n_both_align),
+        "fraction_truth_and_posterior_both_align_innovation": float(n_both_align / len(cycles)) if cycles else 0.0,
+        "n_truth_matches_innovation_better_than_negative_truth": int(n_truth_better),
+        "fraction_truth_matches_innovation_better_than_negative_truth": float(n_truth_better / len(cycles)) if cycles else 0.0,
+        "mean_truth_vs_innovation_cosine": _mean_metric(cycles, "truth_vs_innovation_cosine"),
+        "mean_posterior_vs_innovation_cosine": _mean_metric(cycles, "posterior_vs_innovation_cosine"),
+        "mean_truth_vs_innovation_sign_match_fraction": _mean_metric(
+            cycles, "truth_vs_innovation_sign_match_fraction"
+        ),
+        "mean_posterior_vs_innovation_sign_match_fraction": _mean_metric(
+            cycles, "posterior_vs_innovation_sign_match_fraction"
+        ),
+    }
+
+
 def load_config(path):
     with Path(path).open("r", encoding="utf-8") as handle:
         return yaml.safe_load(handle) or {}
@@ -186,18 +227,37 @@ def run_diagnostic(config_path, result_dir, cycle_idx):
     return metrics
 
 
+def run_all_cycle_diagnostics(config_path, result_dir):
+    result_dir = Path(result_dir)
+    cycles = []
+    for cycle_dir in sorted(result_dir.glob("cycle_*")):
+        try:
+            cycle_idx = int(cycle_dir.name.split("_")[-1])
+        except ValueError:
+            continue
+        cycles.append(run_diagnostic(config_path, result_dir, cycle_idx))
+    return {"summary": summarize_sign_convention_cycles(cycles), "cycles": cycles}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--result-dir", required=True)
     parser.add_argument("--cycle", type=int, default=1)
+    parser.add_argument("--all-cycles", action="store_true")
     parser.add_argument("--output-json")
     args = parser.parse_args()
-    metrics = run_diagnostic(args.config, args.result_dir, args.cycle)
+    metrics = (
+        run_all_cycle_diagnostics(args.config, args.result_dir)
+        if args.all_cycles
+        else run_diagnostic(args.config, args.result_dir, args.cycle)
+    )
     output = (
         Path(args.output_json)
         if args.output_json
-        else Path(args.result_dir) / "results" / f"sign_convention_cycle_{args.cycle:03d}.json"
+        else Path(args.result_dir)
+        / "results"
+        / ("sign_convention_all_cycles.json" if args.all_cycles else f"sign_convention_cycle_{args.cycle:03d}.json")
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(metrics, indent=2, sort_keys=True), encoding="utf-8")

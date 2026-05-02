@@ -8,7 +8,10 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from diagnose_redesigned_osse_sign_convention import compute_sign_convention_metrics
+from diagnose_redesigned_osse_sign_convention import (
+    compute_sign_convention_metrics,
+    summarize_sign_convention_cycles,
+)
 
 
 def test_compute_sign_convention_metrics_reports_alignment():
@@ -37,3 +40,28 @@ def test_compute_sign_convention_metrics_ignores_zero_sign_pairs():
     assert metrics["truth_vs_innovation_n_sign_pairs"] == 1
     assert metrics["posterior_vs_innovation_sign_match_fraction"] == 1.0
     assert metrics["posterior_vs_innovation_n_sign_pairs"] == 2
+
+
+def test_summarize_sign_convention_cycles_counts_joint_alignment():
+    cycles = [
+        {
+            "truth_vs_innovation_cosine": 0.9,
+            "posterior_vs_innovation_cosine": 0.8,
+            "h_delta_truth_rmse_vs_innovation": 1.0,
+            "h_delta_neg_truth_rmse_vs_innovation": 4.0,
+        },
+        {
+            "truth_vs_innovation_cosine": 0.7,
+            "posterior_vs_innovation_cosine": -0.2,
+            "h_delta_truth_rmse_vs_innovation": 2.0,
+            "h_delta_neg_truth_rmse_vs_innovation": 1.0,
+        },
+    ]
+
+    summary = summarize_sign_convention_cycles(cycles)
+
+    assert summary["n_cycles"] == 2
+    assert summary["n_truth_and_posterior_both_align_innovation"] == 1
+    assert summary["n_truth_matches_innovation_better_than_negative_truth"] == 1
+    assert summary["mean_truth_vs_innovation_cosine"] == 0.8
+    assert summary["mean_posterior_vs_innovation_cosine"] == 0.30000000000000004
