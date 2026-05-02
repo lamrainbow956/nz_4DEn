@@ -576,6 +576,57 @@ def test_build_cycle_prior_regrids_to_native_jacobian_grid_before_region_merge(m
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_build_cycle_prior_uses_region_centroids_for_grid_coords(monkeypatch):
+    root = Path("E:/CARBON-NZ/tests/.tmp") / f"cycling-region-centroids-{uuid.uuid4().hex}"
+    grid_dir = root / "grid"
+    grid_dir.mkdir(parents=True)
+    prior_path = root / "prior.nc"
+    grid_path = grid_dir / "grid.nc"
+
+    times = np.array(
+        [
+            np.datetime64("2023-07-31T18:00:00"),
+            np.datetime64("2023-07-31T21:00:00"),
+            np.datetime64("2023-08-01T00:00:00"),
+        ]
+    )
+    xr.Dataset(
+        data_vars={"NEE": (("time", "grid"), np.ones((3, 4), dtype=float))},
+        coords={"time": times, "grid": [0, 1, 2, 3]},
+    ).to_netcdf(prior_path)
+    xr.Dataset(
+        data_vars={
+            "regidx": (("lat", "lon"), np.array([[0.0, 1.0], [2.0, 3.0]])),
+            "land": (("lat", "lon"), np.ones((2, 2), dtype=int)),
+        },
+        coords={"lat": [30.0, 31.0], "lon": [120.0, 122.0]},
+    ).to_netcdf(grid_path)
+
+    config = {
+        "prior_flux": str(prior_path),
+        "grid_file": "grid.nc",
+        "input_dir": str(root),
+        "jacobian_start_date": np.datetime64("2023-08-01T00:00:00"),
+        "backward_periods": 6,
+        "sub_daily_agg": "3h",
+        "flux_scale": 1.0,
+        "use_regional_aggregation": True,
+        "n_regions": 2,
+        "region_map": {0: np.array([0, 1]), 1: np.array([2, 3])},
+        "region_areas": {0: 1.0, 1: 1.0},
+        "flux_aggregation_method": "mean",
+    }
+
+    try:
+        x_prior = build_cycle_prior(cycle_hours=[1], config=config)
+        np.testing.assert_allclose(
+            np.asarray(x_prior.grid_coords, dtype=float),
+            np.array([[30.0, 121.0], [31.0, 121.0]]),
+        )
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_stitch_cycle_posteriors_by_time_deduplicates_overlap_with_later_cycle_weight():
     ds1 = xr.Dataset(
         {"NEE": (("time", "grid"), np.array([[1.0], [3.0]]))},

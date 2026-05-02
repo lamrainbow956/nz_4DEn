@@ -1361,12 +1361,55 @@ def build_cycle_prior(cycle_hours: List[int], config: Dict) -> StateVector:
         x_prior_native.flux, region_map, n_regions, region_areas, flux_aggregation_method
     )
 
-    grid_coords = np.array([(i, 0) for i in range(flux_data.shape[1])], dtype=object)
+    grid_coords = build_region_centroid_grid_coords(config, flux_data.shape[1])
     return StateVector(
         flux=flux_data,
         time_coords=x_prior_native.time_coords,
         grid_coords=grid_coords,
     )
+
+
+def build_region_centroid_grid_coords(config: Dict, n_regions: int) -> np.ndarray:
+    """
+    Build physical region centroid coordinates for regional state vectors.
+
+    B_spatial_corr_len and localization_cutoff are specified in km, so regional
+    coordinates must be physical lat/lon centroids rather than region IDs.
+    """
+    region_map = config.get('region_map', None)
+    if region_map is None:
+        return np.array([(i, 0.0) for i in range(n_regions)], dtype=object)
+
+    grid_file = config.get('grid_file', None)
+    input_dir = config.get('input_dir', 'input_dir')
+    if grid_file is None:
+        return np.array([(i, 0.0) for i in range(n_regions)], dtype=object)
+    grid_path = grid_file if os.path.isabs(str(grid_file)) else os.path.join(input_dir, 'grid', str(grid_file))
+    if not os.path.exists(grid_path):
+        return np.array([(i, 0.0) for i in range(n_regions)], dtype=object)
+
+    try:
+        with xr.open_dataset(grid_path) as grid_ds:
+            if 'lat' not in grid_ds.coords or 'lon' not in grid_ds.coords or 'regidx' not in grid_ds:
+                return np.array([(i, 0.0) for i in range(n_regions)], dtype=object)
+            lat2d, lon2d = np.meshgrid(grid_ds['lat'].values, grid_ds['lon'].values, indexing='ij')
+            regidx = np.asarray(grid_ds['regidx'].values)
+            land = np.asarray(grid_ds['land'].values) == 1 if 'land' in grid_ds else np.isfinite(regidx)
+            coords = []
+            for region_id in sorted(region_map.keys()):
+                members = np.asarray(region_map[region_id], dtype=int)
+                mask = np.isin(regidx, members) & land
+                if not np.any(mask):
+                    coords.append((float(region_id), 0.0))
+                else:
+                    coords.append((float(np.nanmean(lat2d[mask])), float(np.nanmean(lon2d[mask]))))
+    except Exception as exc:
+        print(f"  Warning: failed to build physical region centroids from {grid_path}: {exc}")
+        return np.array([(i, 0.0) for i in range(n_regions)], dtype=object)
+
+    if len(coords) != n_regions:
+        return np.array([(i, 0.0) for i in range(n_regions)], dtype=object)
+    return np.array(coords, dtype=object)
 
 
 def build_cycle_prior_native(cycle_hours: List[int], config: Dict) -> StateVector:
