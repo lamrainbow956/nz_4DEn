@@ -264,6 +264,42 @@ def _validate_metric_lengths(
     return native, score_array, metric_arrays
 
 
+def _validate_group_coverage(
+    native_regions: Sequence[int],
+    groups: Mapping[int, Sequence[int]],
+) -> None:
+    """Ensure group members exactly cover the scored native-region IDs."""
+    expected = sorted(native_regions)
+    members = []
+    for group_id, group_members in groups.items():
+        _validate_integral_id(group_id, "group IDs must be integers")
+        normalized_members = [
+            _validate_integral_id(member, "native region members must be integer IDs")
+            for member in group_members
+        ]
+        if not normalized_members:
+            raise ValueError(f"region group {int(group_id)} is empty")
+        members.extend(normalized_members)
+
+    duplicate_members = sorted({member for member in members if members.count(member) > 1})
+    if duplicate_members:
+        raise ValueError(f"region groups contain duplicate native region IDs: {duplicate_members}")
+
+    observed = sorted(members)
+    if observed == expected:
+        return
+
+    expected_set = set(expected)
+    observed_set = set(observed)
+    missing = sorted(expected_set - observed_set)
+    extra = sorted(observed_set - expected_set)
+    if missing:
+        raise ValueError(f"region groups are missing native region IDs: {missing}")
+    if extra:
+        raise ValueError(f"region groups contain extra native region IDs: {extra}")
+    raise ValueError("region groups do not exactly cover native_regions")
+
+
 def write_region_design_outputs(
     output_root: str | Path,
     grid_dir: str | Path,
@@ -279,6 +315,7 @@ def write_region_design_outputs(
     """Write adaptive region-map JSON and diagnostic tables for one design."""
     validate_mode_inputs(mode)
     native, score_array, metric_arrays = _validate_metric_lengths(native_regions, scores, metrics)
+    _validate_group_coverage(native, groups)
 
     output_dir = Path(output_root) / "region_design" / str(tag)
     output_dir.mkdir(parents=True, exist_ok=True)

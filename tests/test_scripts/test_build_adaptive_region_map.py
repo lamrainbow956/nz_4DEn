@@ -253,6 +253,44 @@ def test_write_region_design_outputs_rejects_length_mismatch(tmp_path):
         )
 
 
+def test_write_region_design_outputs_rejects_groups_missing_native_region(tmp_path):
+    with pytest.raises(ValueError, match="missing native region IDs.*12"):
+        write_region_design_outputs(
+            output_root=tmp_path / "results",
+            grid_dir=tmp_path / "grid",
+            tag="unit",
+            source_grid_file="grid.nc",
+            native_regions=[10, 11, 12],
+            groups={0: [10], 1: [11]},
+            scores=[0.9, 0.2, 0.1],
+            metrics={"sensitivity": [10.0, 2.0, 1.0]},
+            effective_weights={"sensitivity": 1.0},
+            mode="assimilation",
+        )
+
+    assert not (tmp_path / "grid" / "region_map_grid3_adaptive_unit.json").exists()
+    assert not (tmp_path / "results" / "region_design" / "unit" / "region_scores.csv").exists()
+
+
+def test_write_region_design_outputs_rejects_groups_with_extra_native_region(tmp_path):
+    with pytest.raises(ValueError, match="extra native region IDs.*13"):
+        write_region_design_outputs(
+            output_root=tmp_path / "results",
+            grid_dir=tmp_path / "grid",
+            tag="unit",
+            source_grid_file="grid.nc",
+            native_regions=[10, 11, 12],
+            groups={0: [10], 1: [11, 12, 13]},
+            scores=[0.9, 0.2, 0.1],
+            metrics={"sensitivity": [10.0, 2.0, 1.0]},
+            effective_weights={"sensitivity": 1.0},
+            mode="assimilation",
+        )
+
+    assert not (tmp_path / "grid" / "region_map_grid3_adaptive_unit.json").exists()
+    assert not (tmp_path / "results" / "region_design" / "unit" / "region_scores.csv").exists()
+
+
 def test_build_from_metric_table_writes_outputs_from_config(tmp_path):
     workflow_dir = tmp_path / "workflow"
     output_dir = tmp_path / "results"
