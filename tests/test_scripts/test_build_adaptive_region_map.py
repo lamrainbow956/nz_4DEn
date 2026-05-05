@@ -13,8 +13,10 @@ from build_adaptive_region_map import (  # noqa: E402
     build_adaptive_groups,
     build_region_map_payload,
     compute_region_scores,
+    load_metric_table,
     normalize_metric,
     resolve_effective_weights,
+    validate_mode_inputs,
 )
 
 
@@ -22,6 +24,41 @@ def test_normalize_metric_returns_zeros_for_constant_values():
     normalized = normalize_metric([5, 5, 5])
 
     np.testing.assert_allclose(normalized, np.zeros(3))
+
+
+def test_validate_mode_inputs_rejects_true_flux_for_assimilation():
+    with pytest.raises(ValueError, match="true flux"):
+        validate_mode_inputs(mode="assimilation", true_flux_path="true_flux.nc")
+
+
+def test_load_metric_table_reads_native_regions_and_metrics(tmp_path):
+    metric_path = tmp_path / "metrics.csv"
+    metric_path.write_text(
+        "native_region,sensitivity,prior_flux,prior_variability\n"
+        "10,1.5,2.5,3.5\n"
+        "11,4.5,5.5,6.5\n",
+        encoding="utf-8",
+    )
+
+    native_regions, metrics = load_metric_table(metric_path)
+
+    assert native_regions == [10, 11]
+    assert set(metrics) == {"sensitivity", "prior_flux", "prior_variability"}
+    np.testing.assert_allclose(metrics["sensitivity"], [1.5, 4.5])
+    np.testing.assert_allclose(metrics["prior_flux"], [2.5, 5.5])
+    np.testing.assert_allclose(metrics["prior_variability"], [3.5, 6.5])
+
+
+def test_load_metric_table_rejects_missing_metric_values(tmp_path):
+    metric_path = tmp_path / "metrics.csv"
+    metric_path.write_text(
+        "native_region,sensitivity,prior_flux\n"
+        "10,1.5\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="prior_flux.*numeric"):
+        load_metric_table(metric_path)
 
 
 def test_resolve_effective_weights_redistributes_available_terms():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 from numbers import Integral, Real
 from typing import Dict, List, Mapping, Sequence, Tuple
 
@@ -15,6 +16,14 @@ DEFAULT_WEIGHTS = {
     "prior_uncertainty": 0.10,
     "coverage": 0.05,
 }
+
+
+def validate_mode_inputs(mode, true_flux_path=None):
+    """Validate mode-specific inputs for assimilation and OSSE evaluation runs."""
+    if mode not in {"assimilation", "osse-eval"}:
+        raise ValueError("mode must be 'assimilation' or 'osse-eval'")
+    if mode != "osse-eval" and true_flux_path is not None:
+        raise ValueError("true flux input is only allowed for osse-eval mode")
 
 
 def normalize_metric(values):
@@ -90,6 +99,56 @@ def _validate_integral_id(value, label: str) -> int:
     if isinstance(value, Real) and np.isfinite(value) and float(value).is_integer():
         return int(value)
     raise ValueError(label)
+
+
+def _parse_native_region_id(value, label: str) -> int:
+    """Parse CSV native-region IDs without truncating fractional values."""
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError as exc:
+            raise ValueError(label) from exc
+    return _validate_integral_id(value, label)
+
+
+def load_metric_table(path):
+    """Read native region IDs and metric columns from a CSV file."""
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or "native_region" not in reader.fieldnames:
+            raise ValueError("metric table must include a native_region column")
+
+        metric_names = [
+            fieldname
+            for fieldname in reader.fieldnames
+            if fieldname != "native_region"
+        ]
+        native_regions = []
+        metric_values = {metric_name: [] for metric_name in metric_names}
+
+        for row_number, row in enumerate(reader, start=2):
+            native_regions.append(
+                _parse_native_region_id(
+                    row["native_region"],
+                    f"native_region must contain integer IDs at CSV row {row_number}",
+                )
+            )
+            for metric_name in metric_names:
+                raw_value = row[metric_name]
+                try:
+                    metric_values[metric_name].append(float(raw_value))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"metric {metric_name} must be numeric at CSV row {row_number}: {raw_value!r}"
+                    ) from exc
+
+    if not native_regions:
+        raise ValueError("metric table must contain at least one row")
+
+    return native_regions, {
+        metric_name: np.asarray(values, dtype=float)
+        for metric_name, values in metric_values.items()
+    }
 
 
 def _validate_partition_inputs(
