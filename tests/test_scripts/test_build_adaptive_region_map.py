@@ -10,6 +10,8 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from build_adaptive_region_map import (  # noqa: E402
+    build_adaptive_groups,
+    build_region_map_payload,
     compute_region_scores,
     normalize_metric,
     resolve_effective_weights,
@@ -67,3 +69,33 @@ def test_compute_region_scores_combines_available_metrics():
     assert scores.shape == (3,)
     np.testing.assert_allclose(scores, [0.25 / 0.70, 0.45 / 0.70, 0.5])
     assert list(np.argsort(-scores)) == [1, 2, 0]
+
+
+def test_build_adaptive_groups_keeps_top_regions_fine_and_covers_all():
+    scores = np.array([0.9, 0.1, 0.8, 0.2, 0.3, 0.4])
+    native_regions = [10, 11, 12, 13, 14, 15]
+
+    groups = build_adaptive_groups(
+        native_regions=native_regions,
+        scores=scores,
+        fine_regions=2,
+        coarse_regions=2,
+    )
+
+    assert groups[0] == [10]
+    assert groups[1] == [12]
+    covered = sorted(member for members in groups.values() for member in members)
+    assert covered == native_regions
+    assert len(groups) == 4
+
+
+def test_build_region_map_payload_uses_native_region_index_space():
+    groups = {0: [10], 1: [12], 2: [11, 13], 3: [14, 15]}
+
+    payload = build_region_map_payload(groups, source_grid_file="grid3_prior_coverage.nc")
+
+    assert payload["n_regions"] == 4
+    assert payload["index_space"] == "native_region"
+    assert payload["source_grid_file"] == "grid3_prior_coverage.nc"
+    assert payload["native_regions"] == [10, 11, 12, 13, 14, 15]
+    assert payload["region_map"]["2"] == [11, 13]

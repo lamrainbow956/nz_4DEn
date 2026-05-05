@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Dict, List, Mapping, Sequence, Tuple
+
 import numpy as np
 
 
@@ -76,3 +78,80 @@ def compute_region_scores(metrics, weights=None):
     for term, weight in effective_weights.items():
         scores += normalized_metrics[term] * weight
     return scores, effective_weights
+
+
+def _validate_partition_inputs(
+    native_regions: Sequence[int],
+    scores: Sequence[float],
+) -> Tuple[List[int], np.ndarray]:
+    """Normalize partition inputs and reject ambiguous native-region membership."""
+    native = [int(region) for region in native_regions]
+    score_array = np.asarray(scores, dtype=float).reshape(-1)
+    if len(native) != len(score_array):
+        raise ValueError(
+            f"native region count {len(native)} does not match score count {len(score_array)}"
+        )
+    if len(set(native)) != len(native):
+        raise ValueError("native_regions contains duplicates")
+    return native, score_array
+
+
+def build_adaptive_groups(
+    native_regions: Sequence[int],
+    scores: Sequence[float],
+    fine_regions: int,
+    coarse_regions: int,
+) -> Dict[int, List[int]]:
+    """Select high-scoring fine regions and group all remaining native regions."""
+    native, score_array = _validate_partition_inputs(native_regions, scores)
+    fine_regions = int(fine_regions)
+    coarse_regions = int(coarse_regions)
+    if fine_regions < 0:
+        raise ValueError("fine_regions must be >= 0")
+    if coarse_regions < 1:
+        raise ValueError("coarse_regions must be >= 1")
+    if fine_regions >= len(native):
+        raise ValueError("fine_regions must be smaller than the number of native regions")
+
+    ordered_indices = sorted(range(len(native)), key=lambda idx: (-score_array[idx], native[idx]))
+    fine_indices = set(ordered_indices[:fine_regions])
+
+    groups: Dict[int, List[int]] = {}
+    next_group_id = 0
+    for idx in ordered_indices[:fine_regions]:
+        groups[next_group_id] = [native[idx]]
+        next_group_id += 1
+
+    coarse_members = sorted(native[idx] for idx in range(len(native)) if idx not in fine_indices)
+    buckets: List[List[int]] = [[] for _ in range(coarse_regions)]
+    for offset, region in enumerate(coarse_members):
+        buckets[offset % coarse_regions].append(region)
+
+    for bucket in buckets:
+        if bucket:
+            groups[next_group_id] = bucket
+            next_group_id += 1
+
+    return groups
+
+
+def build_region_map_payload(groups: Mapping[int, Sequence[int]], source_grid_file: str) -> dict:
+    """Build the custom native-region-map JSON payload consumed by aggregation code."""
+    normalized_groups = {
+        int(group_id): sorted(int(member) for member in members)
+        for group_id, members in groups.items()
+    }
+    all_members = [member for members in normalized_groups.values() for member in members]
+    if len(all_members) != len(set(all_members)):
+        raise ValueError("region groups contain duplicate native regions")
+
+    return {
+        "n_regions": len(normalized_groups),
+        "index_space": "native_region",
+        "source_grid_file": str(source_grid_file),
+        "native_regions": sorted(all_members),
+        "region_map": {
+            str(group_id): normalized_groups[group_id]
+            for group_id in sorted(normalized_groups)
+        },
+    }
