@@ -2,6 +2,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -37,6 +38,15 @@ def test_resolve_effective_weights_redistributes_available_terms():
         "sensitivity": 0.45 / 0.70,
         "prior_flux": 0.25 / 0.70,
     }
+
+
+@pytest.mark.parametrize("bad_weight", [float("inf"), float("nan")])
+def test_resolve_effective_weights_rejects_non_finite_available_weights(bad_weight):
+    with pytest.raises(ValueError, match="non-finite weight"):
+        resolve_effective_weights(
+            {"sensitivity": bad_weight, "prior_flux": 0.25},
+            available_terms={"sensitivity", "prior_flux"},
+        )
 
 
 def test_compute_region_scores_combines_available_metrics():

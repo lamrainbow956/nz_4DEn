@@ -35,11 +35,15 @@ def normalize_metric(values):
 def resolve_effective_weights(weights, available_terms):
     """Keep positive available weights and renormalize them to sum to one."""
     available_terms = set(available_terms)
-    effective = {
-        term: float(weight)
-        for term, weight in weights.items()
-        if term in available_terms and float(weight) > 0.0
-    }
+    effective = {}
+    for term, weight in weights.items():
+        if term not in available_terms:
+            continue
+        weight = float(weight)
+        if not np.isfinite(weight):
+            raise ValueError(f"non-finite weight for available term {term}: {weight}")
+        if weight > 0.0:
+            effective[term] = weight
     total = sum(effective.values())
     if total <= 0.0:
         raise ValueError("no positive weights available for scoring")
