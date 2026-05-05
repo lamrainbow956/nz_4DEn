@@ -89,6 +89,27 @@ def test_build_adaptive_groups_keeps_top_regions_fine_and_covers_all():
     assert len(groups) == 4
 
 
+@pytest.mark.parametrize("bad_score", [float("nan"), float("inf"), float("-inf")])
+def test_build_adaptive_groups_rejects_non_finite_scores(bad_score):
+    with pytest.raises(ValueError, match="scores must be finite"):
+        build_adaptive_groups(
+            native_regions=[10, 11, 12],
+            scores=[0.9, bad_score, 0.1],
+            fine_regions=1,
+            coarse_regions=1,
+        )
+
+
+def test_build_adaptive_groups_rejects_non_integer_native_region_ids():
+    with pytest.raises(ValueError, match="native_regions must contain integer IDs"):
+        build_adaptive_groups(
+            native_regions=[10.5],
+            scores=[0.9],
+            fine_regions=0,
+            coarse_regions=1,
+        )
+
+
 def test_build_region_map_payload_uses_native_region_index_space():
     groups = {0: [10], 1: [12], 2: [11, 13], 3: [14, 15]}
 
@@ -99,3 +120,22 @@ def test_build_region_map_payload_uses_native_region_index_space():
     assert payload["source_grid_file"] == "grid3_prior_coverage.nc"
     assert payload["native_regions"] == [10, 11, 12, 13, 14, 15]
     assert payload["region_map"]["2"] == [11, 13]
+
+
+def test_build_region_map_payload_rejects_non_integer_group_ids():
+    with pytest.raises(ValueError, match="group IDs must be integers"):
+        build_region_map_payload({0.5: [10]}, source_grid_file="grid.nc")
+
+
+def test_build_region_map_payload_rejects_non_integer_member_ids():
+    with pytest.raises(ValueError, match="native region members must be integer IDs"):
+        build_region_map_payload({0: [10.2]}, source_grid_file="grid.nc")
+
+
+def test_build_region_map_payload_rejects_duplicate_normalized_group_ids():
+    class DuplicateGroupIds:
+        def items(self):
+            return [(0, [10]), (0.0, [11])]
+
+    with pytest.raises(ValueError, match="duplicate group IDs"):
+        build_region_map_payload(DuplicateGroupIds(), source_grid_file="grid.nc")

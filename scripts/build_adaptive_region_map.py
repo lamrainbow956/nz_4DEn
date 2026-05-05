@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from numbers import Integral, Real
 from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -80,17 +81,33 @@ def compute_region_scores(metrics, weights=None):
     return scores, effective_weights
 
 
+def _validate_integral_id(value, label: str) -> int:
+    """Return an integer ID only when conversion would not truncate information."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(label)
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real) and np.isfinite(value) and float(value).is_integer():
+        return int(value)
+    raise ValueError(label)
+
+
 def _validate_partition_inputs(
     native_regions: Sequence[int],
     scores: Sequence[float],
 ) -> Tuple[List[int], np.ndarray]:
     """Normalize partition inputs and reject ambiguous native-region membership."""
-    native = [int(region) for region in native_regions]
+    native = [
+        _validate_integral_id(region, "native_regions must contain integer IDs")
+        for region in native_regions
+    ]
     score_array = np.asarray(scores, dtype=float).reshape(-1)
     if len(native) != len(score_array):
         raise ValueError(
             f"native region count {len(native)} does not match score count {len(score_array)}"
         )
+    if not np.all(np.isfinite(score_array)):
+        raise ValueError("scores must be finite")
     if len(set(native)) != len(native):
         raise ValueError("native_regions contains duplicates")
     return native, score_array
@@ -137,10 +154,15 @@ def build_adaptive_groups(
 
 def build_region_map_payload(groups: Mapping[int, Sequence[int]], source_grid_file: str) -> dict:
     """Build the custom native-region-map JSON payload consumed by aggregation code."""
-    normalized_groups = {
-        int(group_id): sorted(int(member) for member in members)
-        for group_id, members in groups.items()
-    }
+    normalized_groups = {}
+    for group_id, members in groups.items():
+        normalized_group_id = _validate_integral_id(group_id, "group IDs must be integers")
+        if normalized_group_id in normalized_groups:
+            raise ValueError("duplicate group IDs after normalization")
+        normalized_groups[normalized_group_id] = sorted(
+            _validate_integral_id(member, "native region members must be integer IDs")
+            for member in members
+        )
     all_members = [member for members in normalized_groups.values() for member in members]
     if len(all_members) != len(set(all_members)):
         raise ValueError("region groups contain duplicate native regions")
