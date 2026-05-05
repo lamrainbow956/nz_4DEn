@@ -31,6 +31,16 @@ def test_validate_mode_inputs_rejects_true_flux_for_assimilation():
         validate_mode_inputs(mode="assimilation", true_flux_path="true_flux.nc")
 
 
+@pytest.mark.parametrize("mode", ["Assimilation", " assimilation ", "OSSE-EVAL", " osse-eval "])
+def test_validate_mode_inputs_normalizes_mode(mode):
+    validate_mode_inputs(mode=mode)
+
+
+@pytest.mark.parametrize("true_flux_path", ["", "   "])
+def test_validate_mode_inputs_treats_empty_true_flux_path_as_absent(true_flux_path):
+    validate_mode_inputs(mode="assimilation", true_flux_path=true_flux_path)
+
+
 def test_load_metric_table_reads_native_regions_and_metrics(tmp_path):
     metric_path = tmp_path / "metrics.csv"
     metric_path.write_text(

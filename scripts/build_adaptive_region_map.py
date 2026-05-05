@@ -20,9 +20,11 @@ DEFAULT_WEIGHTS = {
 
 def validate_mode_inputs(mode, true_flux_path=None):
     """Validate mode-specific inputs for assimilation and OSSE evaluation runs."""
-    if mode not in {"assimilation", "osse-eval"}:
+    normalized_mode = str(mode).strip().lower()
+    if normalized_mode not in {"assimilation", "osse-eval"}:
         raise ValueError("mode must be 'assimilation' or 'osse-eval'")
-    if mode != "osse-eval" and true_flux_path is not None:
+    has_true_flux_path = true_flux_path is not None and str(true_flux_path).strip() != ""
+    if normalized_mode == "assimilation" and has_true_flux_path:
         raise ValueError("true flux input is only allowed for osse-eval mode")
 
 
