@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
+import json
 from numbers import Integral, Real
+from pathlib import Path
 from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
+import yaml
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 DEFAULT_WEIGHTS = {
@@ -238,3 +245,159 @@ def build_region_map_payload(groups: Mapping[int, Sequence[int]], source_grid_fi
             for group_id in sorted(normalized_groups)
         },
     }
+
+
+def _validate_metric_lengths(
+    native_regions: Sequence[int],
+    scores: Sequence[float],
+    metrics: Mapping[str, Sequence[float]],
+) -> Tuple[List[int], np.ndarray, Dict[str, np.ndarray]]:
+    native, score_array = _validate_partition_inputs(native_regions, scores)
+    metric_arrays = {}
+    for name, values in metrics.items():
+        metric_array = np.asarray(values, dtype=float).reshape(-1)
+        if len(metric_array) != len(native):
+            raise ValueError(
+                f"metric length mismatch for {name}: {len(metric_array)} vs native region count {len(native)}"
+            )
+        metric_arrays[name] = metric_array
+    return native, score_array, metric_arrays
+
+
+def write_region_design_outputs(
+    output_root: str | Path,
+    grid_dir: str | Path,
+    tag: str,
+    source_grid_file: str,
+    native_regions: Sequence[int],
+    groups: Mapping[int, Sequence[int]],
+    scores: Sequence[float],
+    metrics: Mapping[str, Sequence[float]],
+    effective_weights: Mapping[str, float],
+    mode: str,
+) -> Dict[str, str]:
+    """Write adaptive region-map JSON and diagnostic tables for one design."""
+    validate_mode_inputs(mode)
+    native, score_array, metric_arrays = _validate_metric_lengths(native_regions, scores, metrics)
+
+    output_dir = Path(output_root) / "region_design" / str(tag)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    grid_dir = Path(grid_dir)
+    grid_dir.mkdir(parents=True, exist_ok=True)
+
+    region_map_path = grid_dir / f"region_map_grid3_adaptive_{tag}.json"
+    scores_path = output_dir / "region_scores.csv"
+    groups_path = output_dir / "region_groups.csv"
+    summary_path = output_dir / "region_design_summary.json"
+
+    payload = build_region_map_payload(groups, source_grid_file=source_grid_file)
+    region_map_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    metric_names = sorted(metric_arrays)
+    with scores_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["native_region", "score"] + metric_names)
+        writer.writeheader()
+        for idx, native_region in enumerate(native):
+            row = {"native_region": native_region, "score": float(score_array[idx])}
+            for metric_name in metric_names:
+                row[metric_name] = float(metric_arrays[metric_name][idx])
+            writer.writerow(row)
+
+    with groups_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["state_region", "native_regions", "n_native_regions"],
+        )
+        writer.writeheader()
+        for state_region in sorted(groups):
+            normalized_state_region = _validate_integral_id(state_region, "group IDs must be integers")
+            members = [
+                _validate_integral_id(member, "native region members must be integer IDs")
+                for member in groups[state_region]
+            ]
+            writer.writerow(
+                {
+                    "state_region": normalized_state_region,
+                    "native_regions": " ".join(str(member) for member in members),
+                    "n_native_regions": len(members),
+                }
+            )
+
+    summary = {
+        "mode": str(mode).strip().lower(),
+        "tag": str(tag),
+        "n_regions": len(groups),
+        "n_native_regions": len(native),
+        "effective_weights": {name: float(weight) for name, weight in effective_weights.items()},
+        "region_map": str(region_map_path),
+        "scores": str(scores_path),
+        "groups": str(groups_path),
+    }
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    return {
+        "region_map": str(region_map_path),
+        "scores": str(scores_path),
+        "groups": str(groups_path),
+        "summary": str(summary_path),
+    }
+
+
+def load_config(path: str | Path) -> dict:
+    """Load a FourDEnVar YAML configuration file."""
+    with Path(path).open("r", encoding="utf-8") as handle:
+        config = yaml.safe_load(handle)
+    if not isinstance(config, dict):
+        raise ValueError("config must contain a YAML mapping")
+    return config
+
+
+def build_from_metric_table(args: argparse.Namespace) -> Dict[str, str]:
+    """Build and write an adaptive region map from a metric-table CSV."""
+    validate_mode_inputs(args.mode, args.true_flux_path)
+    config = load_config(args.config)
+    native_regions, metrics = load_metric_table(args.metrics)
+    scores, effective_weights = compute_region_scores(metrics, DEFAULT_WEIGHTS)
+    groups = build_adaptive_groups(
+        native_regions=native_regions,
+        scores=scores,
+        fine_regions=args.fine_regions,
+        coarse_regions=args.coarse_regions,
+    )
+
+    workflow_dir = Path(str(config.get("workflow_dir", REPO_ROOT))).resolve()
+    output_root = Path(str(config.get("output_dir", workflow_dir / "results"))).resolve()
+    grid_dir = workflow_dir / "input_dir" / "grid"
+    source_grid_file = str(
+        config.get("prior_flux_grid_file", config.get("grid_file", "grid3_prior_coverage.nc"))
+    )
+    return write_region_design_outputs(
+        output_root=output_root,
+        grid_dir=grid_dir,
+        tag=args.tag,
+        source_grid_file=source_grid_file,
+        native_regions=native_regions,
+        groups=groups,
+        scores=scores,
+        metrics=metrics,
+        effective_weights=effective_weights,
+        mode=args.mode,
+    )
+
+
+def main() -> None:
+    """Run the adaptive region-map builder from command-line inputs."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--metrics", required=True, help="CSV with native_region and metric columns")
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--fine-regions", type=int, default=20)
+    parser.add_argument("--coarse-regions", type=int, default=8)
+    parser.add_argument("--mode", choices=["assimilation", "osse-eval"], default="assimilation")
+    parser.add_argument("--true-flux-path")
+    created = build_from_metric_table(parser.parse_args())
+    print(json.dumps(created, indent=2))
+
+
+if __name__ == "__main__":
+    main()

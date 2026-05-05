@@ -1,3 +1,5 @@
+import argparse
+import json
 from pathlib import Path
 import sys
 
@@ -11,12 +13,14 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from build_adaptive_region_map import (  # noqa: E402
     build_adaptive_groups,
+    build_from_metric_table,
     build_region_map_payload,
     compute_region_scores,
     load_metric_table,
     normalize_metric,
     resolve_effective_weights,
     validate_mode_inputs,
+    write_region_design_outputs,
 )
 
 
@@ -186,3 +190,101 @@ def test_build_region_map_payload_rejects_duplicate_normalized_group_ids():
 
     with pytest.raises(ValueError, match="duplicate group IDs"):
         build_region_map_payload(DuplicateGroupIds(), source_grid_file="grid.nc")
+
+
+def test_write_region_design_outputs_creates_map_scores_groups_and_summary(tmp_path):
+    groups = {0: [10], 1: [11, 12]}
+    scores = np.array([0.9, 0.2, 0.1])
+    metrics = {"sensitivity": np.array([10.0, 2.0, 1.0])}
+    effective_weights = {"sensitivity": 1.0}
+
+    created = write_region_design_outputs(
+        output_root=tmp_path / "results",
+        grid_dir=tmp_path / "input_dir" / "grid",
+        tag="unit",
+        source_grid_file="grid3_prior_coverage.nc",
+        native_regions=[10, 11, 12],
+        groups=groups,
+        scores=scores,
+        metrics=metrics,
+        effective_weights=effective_weights,
+        mode="assimilation",
+    )
+
+    region_map_path = Path(created["region_map"])
+    scores_path = Path(created["scores"])
+    groups_path = Path(created["groups"])
+    summary_path = Path(created["summary"])
+
+    assert region_map_path == tmp_path / "input_dir" / "grid" / "region_map_grid3_adaptive_unit.json"
+    assert scores_path == tmp_path / "results" / "region_design" / "unit" / "region_scores.csv"
+    assert groups_path == tmp_path / "results" / "region_design" / "unit" / "region_groups.csv"
+    assert summary_path == tmp_path / "results" / "region_design" / "unit" / "region_design_summary.json"
+
+    payload = json.loads(region_map_path.read_text(encoding="utf-8"))
+    assert payload["region_map"] == {"0": [10], "1": [11, 12]}
+
+    score_lines = scores_path.read_text(encoding="utf-8").splitlines()
+    assert score_lines[0] == "native_region,score,sensitivity"
+    assert score_lines[1].startswith("10,0.9,10.0")
+
+    group_lines = groups_path.read_text(encoding="utf-8").splitlines()
+    assert group_lines[0] == "state_region,native_regions,n_native_regions"
+    assert "1,11 12,2" in group_lines
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["mode"] == "assimilation"
+    assert summary["n_regions"] == 2
+
+
+def test_write_region_design_outputs_rejects_length_mismatch(tmp_path):
+    with pytest.raises(ValueError, match="native region count .* score count"):
+        write_region_design_outputs(
+            output_root=tmp_path / "results",
+            grid_dir=tmp_path / "grid",
+            tag="unit",
+            source_grid_file="grid.nc",
+            native_regions=[10, 11],
+            groups={0: [10], 1: [11]},
+            scores=[0.1],
+            metrics={"sensitivity": [1.0, 2.0]},
+            effective_weights={"sensitivity": 1.0},
+            mode="assimilation",
+        )
+
+
+def test_build_from_metric_table_writes_outputs_from_config(tmp_path):
+    workflow_dir = tmp_path / "workflow"
+    output_dir = tmp_path / "results"
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        f"workflow_dir: {workflow_dir}\n"
+        f"output_dir: {output_dir}\n"
+        "grid_file: grid3_prior_coverage.nc\n",
+        encoding="utf-8",
+    )
+    metric_path = tmp_path / "metrics.csv"
+    metric_path.write_text(
+        "native_region,sensitivity,prior_flux\n"
+        "10,3.0,0.0\n"
+        "11,2.0,1.0\n"
+        "12,1.0,2.0\n",
+        encoding="utf-8",
+    )
+
+    created = build_from_metric_table(
+        argparse.Namespace(
+            config=config_path,
+            metrics=metric_path,
+            tag="candidate",
+            fine_regions=1,
+            coarse_regions=1,
+            mode="osse-eval",
+            true_flux_path="truth.nc",
+        )
+    )
+
+    assert Path(created["region_map"]) == workflow_dir / "input_dir" / "grid" / "region_map_grid3_adaptive_candidate.json"
+    summary = json.loads(Path(created["summary"]).read_text(encoding="utf-8"))
+    assert summary["mode"] == "osse-eval"
+    assert summary["n_regions"] == 2
