@@ -20,6 +20,7 @@ from build_adaptive_region_map import (  # noqa: E402
     normalize_metric,
     resolve_effective_weights,
     validate_mode_inputs,
+    validate_output_tag,
     write_region_design_outputs,
 )
 
@@ -43,6 +44,16 @@ def test_validate_mode_inputs_normalizes_mode(mode):
 @pytest.mark.parametrize("true_flux_path", ["", "   "])
 def test_validate_mode_inputs_treats_empty_true_flux_path_as_absent(true_flux_path):
     validate_mode_inputs(mode="assimilation", true_flux_path=true_flux_path)
+
+
+def test_validate_output_tag_accepts_filename_safe_slug():
+    assert validate_output_tag("grid3_adaptive-f20.c8") == "grid3_adaptive-f20.c8"
+
+
+@pytest.mark.parametrize("tag", ["", "   ", ".", "..", "../escape", "..\\escape", "nested/path"])
+def test_validate_output_tag_rejects_path_like_or_empty_tags(tag):
+    with pytest.raises(ValueError, match="tag"):
+        validate_output_tag(tag)
 
 
 def test_load_metric_table_reads_native_regions_and_metrics(tmp_path):

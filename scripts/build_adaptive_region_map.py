@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 from numbers import Integral, Real
 from pathlib import Path
 from typing import Dict, List, Mapping, Sequence, Tuple
@@ -23,6 +24,7 @@ DEFAULT_WEIGHTS = {
     "prior_uncertainty": 0.10,
     "coverage": 0.05,
 }
+TAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def validate_mode_inputs(mode, true_flux_path=None):
@@ -33,6 +35,22 @@ def validate_mode_inputs(mode, true_flux_path=None):
     has_true_flux_path = true_flux_path is not None and str(true_flux_path).strip() != ""
     if normalized_mode == "assimilation" and has_true_flux_path:
         raise ValueError("true flux input is only allowed for osse-eval mode")
+
+
+def validate_output_tag(tag):
+    """Validate output tags before using them in paths or filenames."""
+    normalized = str(tag).strip()
+    if not normalized:
+        raise ValueError("tag must not be empty")
+    if normalized in {".", ".."}:
+        raise ValueError("tag must not be '.' or '..'")
+    if "/" in normalized or "\\" in normalized:
+        raise ValueError("tag must not contain path separators")
+    if not TAG_PATTERN.fullmatch(normalized):
+        raise ValueError(
+            "tag must start with an alphanumeric character and contain only letters, numbers, '.', '_', or '-'"
+        )
+    return normalized
 
 
 def normalize_metric(values):
@@ -314,15 +332,16 @@ def write_region_design_outputs(
 ) -> Dict[str, str]:
     """Write adaptive region-map JSON and diagnostic tables for one design."""
     validate_mode_inputs(mode)
+    safe_tag = validate_output_tag(tag)
     native, score_array, metric_arrays = _validate_metric_lengths(native_regions, scores, metrics)
     _validate_group_coverage(native, groups)
 
-    output_dir = Path(output_root) / "region_design" / str(tag)
+    output_dir = Path(output_root) / "region_design" / safe_tag
     output_dir.mkdir(parents=True, exist_ok=True)
     grid_dir = Path(grid_dir)
     grid_dir.mkdir(parents=True, exist_ok=True)
 
-    region_map_path = grid_dir / f"region_map_grid3_adaptive_{tag}.json"
+    region_map_path = grid_dir / f"region_map_grid3_adaptive_{safe_tag}.json"
     scores_path = output_dir / "region_scores.csv"
     groups_path = output_dir / "region_groups.csv"
     summary_path = output_dir / "region_design_summary.json"
@@ -362,7 +381,7 @@ def write_region_design_outputs(
 
     summary = {
         "mode": str(mode).strip().lower(),
-        "tag": str(tag),
+        "tag": safe_tag,
         "n_regions": len(groups),
         "n_native_regions": len(native),
         "effective_weights": {name: float(weight) for name, weight in effective_weights.items()},
