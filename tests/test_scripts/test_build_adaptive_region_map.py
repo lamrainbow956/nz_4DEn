@@ -5,6 +5,7 @@ import sys
 
 import numpy as np
 import pytest
+import xarray as xr
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -13,9 +14,11 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from build_adaptive_region_map import (  # noqa: E402
     build_adaptive_groups,
+    build_landcover_footprint_groups,
     build_from_metric_table,
     build_region_map_payload,
     compute_region_scores,
+    load_landcover_profiles_from_grid,
     load_metric_table,
     normalize_metric,
     resolve_effective_weights,
@@ -149,6 +152,60 @@ def test_build_adaptive_groups_keeps_top_regions_fine_and_covers_all():
     covered = sorted(member for members in groups.values() for member in members)
     assert covered == native_regions
     assert len(groups) == 4
+
+
+def test_build_landcover_footprint_groups_prioritizes_landcover_over_region_id():
+    scores = np.array([0.9, 0.1, 0.8, 0.2, 0.3, 0.4])
+    native_regions = [10, 11, 12, 13, 14, 15]
+    landcover_profiles = {
+        10: [1.0, 0.0],
+        11: [1.0, 0.0],
+        12: [0.0, 1.0],
+        13: [0.0, 1.0],
+        14: [1.0, 0.0],
+        15: [0.0, 1.0],
+    }
+
+    groups = build_landcover_footprint_groups(
+        native_regions=native_regions,
+        scores=scores,
+        fine_regions=2,
+        coarse_regions=2,
+        landcover_profiles=landcover_profiles,
+        footprint_features={region: [float(region)] for region in native_regions},
+        prior_flux={region: float(region) for region in native_regions},
+    )
+
+    assert groups[0] == [10]
+    assert groups[1] == [12]
+    coarse_groups = [set(members) for group_id, members in groups.items() if group_id >= 2]
+    assert {11, 14} in coarse_groups
+    assert {13, 15} in coarse_groups
+
+
+def test_load_landcover_profiles_from_grid_uses_area_weighted_one_hot_fractions(tmp_path):
+    grid_path = tmp_path / "grid.nc"
+    ds = xr.Dataset(
+        data_vars={
+            "regidx": (("lat", "lon"), np.array([[10, 10], [11, 11]], dtype=float)),
+            "land": (("lat", "lon"), np.array([[1, 1], [1, 1]], dtype=int)),
+            "area": (("lat", "lon"), np.array([[1.0, 3.0], [2.0, 2.0]], dtype=float)),
+            "EBF": (("lat", "lon"), np.array([[1, 0], [0, 0]], dtype=int)),
+            "cropland": (("lat", "lon"), np.array([[0, 1], [1, 1]], dtype=int)),
+            "water": (("lat", "lon"), np.array([[0, 0], [0, 0]], dtype=int)),
+        },
+        coords={"lat": [0, 1], "lon": [0, 1]},
+    )
+    ds.to_netcdf(grid_path)
+
+    profiles = load_landcover_profiles_from_grid(
+        grid_path,
+        native_regions=[10, 11],
+        landcover_vars=["EBF", "cropland", "water"],
+    )
+
+    np.testing.assert_allclose(profiles[10], [0.25, 0.75, 0.0])
+    np.testing.assert_allclose(profiles[11], [0.0, 1.0, 0.0])
 
 
 @pytest.mark.parametrize("bad_score", [float("nan"), float("inf"), float("-inf")])
@@ -328,6 +385,7 @@ def test_build_from_metric_table_writes_outputs_from_config(tmp_path):
             tag="candidate",
             fine_regions=1,
             coarse_regions=1,
+            coarse_grouping="round-robin",
             mode="osse-eval",
             true_flux_path="truth.nc",
         )
@@ -337,3 +395,56 @@ def test_build_from_metric_table_writes_outputs_from_config(tmp_path):
     summary = json.loads(Path(created["summary"]).read_text(encoding="utf-8"))
     assert summary["mode"] == "osse-eval"
     assert summary["n_regions"] == 2
+
+
+def test_build_from_metric_table_can_use_landcover_footprint_grouping(tmp_path):
+    workflow_dir = tmp_path / "workflow"
+    grid_dir = workflow_dir / "input_dir" / "grid"
+    grid_dir.mkdir(parents=True)
+    output_dir = tmp_path / "results"
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        f"workflow_dir: {workflow_dir}\n"
+        f"output_dir: {output_dir}\n"
+        "grid_file: grid.nc\n",
+        encoding="utf-8",
+    )
+    xr.Dataset(
+        data_vars={
+            "regidx": (("lat", "lon"), np.array([[10, 11, 12, 13, 14, 15]], dtype=float)),
+            "land": (("lat", "lon"), np.ones((1, 6), dtype=int)),
+            "area": (("lat", "lon"), np.ones((1, 6), dtype=float)),
+            "EBF": (("lat", "lon"), np.array([[1, 1, 0, 1, 0, 0]], dtype=int)),
+            "cropland": (("lat", "lon"), np.array([[0, 0, 1, 0, 1, 1]], dtype=int)),
+        },
+        coords={"lat": [0], "lon": np.arange(6)},
+    ).to_netcdf(grid_dir / "grid.nc")
+    metric_path = tmp_path / "metrics.csv"
+    metric_path.write_text(
+        "native_region,sensitivity,prior_flux\n"
+        "10,9.0,0.0\n"
+        "11,1.0,1.0\n"
+        "12,8.0,2.0\n"
+        "13,2.0,3.0\n"
+        "14,3.0,4.0\n"
+        "15,4.0,5.0\n",
+        encoding="utf-8",
+    )
+
+    created = build_from_metric_table(
+        argparse.Namespace(
+            config=config_path,
+            metrics=metric_path,
+            tag="landcover",
+            fine_regions=2,
+            coarse_regions=2,
+            coarse_grouping="landcover-footprint",
+            mode="assimilation",
+            true_flux_path=None,
+        )
+    )
+
+    groups_path = Path(created["groups"])
+    groups_text = groups_path.read_text(encoding="utf-8")
+    assert "2,11 13,2" in groups_text
+    assert "3,14 15,2" in groups_text

@@ -32,6 +32,11 @@ from assimilators.registry import AssimilatorRegistry
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
+def build_fourdenvar_combined_output_path(run_output_dir):
+    """Return a short combined-product path to avoid Windows NetCDF path limits."""
+    return os.path.join(run_output_dir, "combined.nc")
+
+
 def run_inversion_scipts(year_month, args = None):
     """
     Run inversion scripts in sequence
@@ -93,9 +98,6 @@ def run_inversion_scipts(year_month, args = None):
         if method_name == 'fourdenvar':
             print('#~~~~~~~~~~~~~~~ Running 4DEnVar inversion ~~~~~~~~~~~~~~~#')
 
-            # 确保 flux_scale 配置传递
-            config['flux_scale'] = getattr(args, 'flux', config.get('flux_scale', 1.0))
-
             # 设置输出目录
             output_dir = config.get('output_dir', 'results/')
             experiment_name = config.get('name', '4denvar_run')
@@ -111,7 +113,7 @@ def run_inversion_scipts(year_month, args = None):
             # 合并结果
             skip_first = config.get('skip_first_cycles', 3)
             skip_last = config.get('skip_last_cycles', 3)
-            combined_output = os.path.join(run_output_dir, f'{experiment_name}_combined.nc')
+            combined_output = build_fourdenvar_combined_output_path(run_output_dir)
 
             combine_and_distribute_posterior(
                 result_dir=run_output_dir,

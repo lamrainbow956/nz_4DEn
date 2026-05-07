@@ -365,7 +365,6 @@ def _regional_truth_state_for_cycle(path: Path, cycle_hours, config: dict) -> np
 
     truth_config = dict(config)
     truth_config["prior_flux"] = str(path)
-    truth_config["flux_scale"] = 1.0
     truth_config = _ensure_regional_config(truth_config)
     truth_state = build_cycle_prior(cycle_hours, truth_config)
     n_regions = len(config.get("region_map", {}))

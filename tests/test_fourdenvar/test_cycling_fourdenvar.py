@@ -494,7 +494,7 @@ def test_build_cycle_prior_uses_backward_state_window_for_first_cycle():
         "jacobian_start_date": np.datetime64("2023-08-01T00:00:00"),
         "backward_periods": 6,
         "sub_daily_agg": "3h",
-        "flux_scale": 1.0,
+        "flux_scale": 0.5,
         "input_dir": str(root),
     }
 
@@ -609,7 +609,7 @@ def test_build_cycle_prior_uses_region_centroids_for_grid_coords(monkeypatch):
         "jacobian_start_date": np.datetime64("2023-08-01T00:00:00"),
         "backward_periods": 6,
         "sub_daily_agg": "3h",
-        "flux_scale": 1.0,
+        "flux_scale": 0.5,
         "use_regional_aggregation": True,
         "n_regions": 2,
         "region_map": {0: np.array([0, 1]), 1: np.array([2, 3])},

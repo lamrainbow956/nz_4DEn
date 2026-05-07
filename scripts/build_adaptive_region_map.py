@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
+import xarray as xr
 import yaml
 
 
@@ -24,6 +25,26 @@ DEFAULT_WEIGHTS = {
     "prior_uncertainty": 0.10,
     "coverage": 0.05,
 }
+DEFAULT_GROUPING_WEIGHTS = {
+    "landcover": 0.45,
+    "footprint": 0.30,
+    "prior_flux": 0.15,
+    "space": 0.10,
+}
+DEFAULT_LANDCOVER_VARS = [
+    "EBF",
+    "ENF",
+    "cropland",
+    "dairy",
+    "sheep_beef",
+    "ungrazed",
+    "water",
+    "wetland",
+    "settlements",
+    "coast",
+    "other",
+    "shrub",
+]
 TAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
@@ -238,6 +259,243 @@ def build_adaptive_groups(
     return groups
 
 
+def _as_feature_array(value, label: str) -> np.ndarray:
+    array = np.asarray(value, dtype=float).reshape(-1)
+    if array.size == 0 or not np.all(np.isfinite(array)):
+        raise ValueError(f"{label} must contain finite feature values")
+    return array
+
+
+def _cosine_distance(left: np.ndarray, right: np.ndarray) -> float:
+    left_norm = float(np.linalg.norm(left))
+    right_norm = float(np.linalg.norm(right))
+    if left_norm == 0.0 and right_norm == 0.0:
+        return 0.0
+    if left_norm == 0.0 or right_norm == 0.0:
+        return 1.0
+    similarity = float(np.dot(left, right) / (left_norm * right_norm))
+    return 1.0 - max(-1.0, min(1.0, similarity))
+
+
+def _scalar_range(values: Mapping[int, float] | None) -> float:
+    if not values:
+        return 1.0
+    finite_values = [float(value) for value in values.values() if np.isfinite(float(value))]
+    if not finite_values:
+        return 1.0
+    value_range = max(finite_values) - min(finite_values)
+    return value_range if value_range > 0.0 else 1.0
+
+
+def _group_centroid(group: Sequence[int], features: Mapping[int, np.ndarray]) -> np.ndarray:
+    return np.mean([features[region] for region in group], axis=0)
+
+
+def _group_scalar_mean(group: Sequence[int], values: Mapping[int, float] | None) -> float:
+    if not values:
+        return 0.0
+    return float(np.mean([float(values.get(region, 0.0)) for region in group]))
+
+
+def _assign_to_landcover_groups(
+    members: Sequence[int],
+    landcover_features: Mapping[int, np.ndarray],
+    footprint_features: Mapping[int, np.ndarray] | None,
+    prior_flux: Mapping[int, float] | None,
+    coarse_regions: int,
+    weights: Mapping[str, float],
+) -> List[List[int]]:
+    unassigned = list(members)
+    seed_regions = []
+    seen_landcover_classes = set()
+    for region in members:
+        landcover_class = int(np.argmax(landcover_features[region]))
+        if landcover_class in seen_landcover_classes:
+            continue
+        seed_regions.append(region)
+        seen_landcover_classes.add(landcover_class)
+        if len(seed_regions) == coarse_regions:
+            break
+    for region in members:
+        if len(seed_regions) == coarse_regions:
+            break
+        if region not in seed_regions:
+            seed_regions.append(region)
+
+    buckets: List[List[int]] = [[region] for region in seed_regions]
+    unassigned = [region for region in unassigned if region not in seed_regions]
+    max_bucket_size = int(np.ceil(len(members) / float(coarse_regions)))
+    footprint_range = _scalar_range(
+        {
+            region: float(np.linalg.norm(feature))
+            for region, feature in (footprint_features or {}).items()
+        }
+    )
+    prior_flux_range = _scalar_range(prior_flux)
+    space_range = max(max(members) - min(members), 1)
+
+    for region in unassigned:
+        best_idx = None
+        best_cost = None
+        for idx, bucket in enumerate(buckets):
+            if len(bucket) >= max_bucket_size:
+                continue
+
+            landcover_cost = _cosine_distance(
+                landcover_features[region],
+                _group_centroid(bucket, landcover_features),
+            )
+
+            footprint_cost = 0.0
+            if footprint_features:
+                footprint_cost = _cosine_distance(
+                    footprint_features[region],
+                    _group_centroid(bucket, footprint_features),
+                )
+
+            flux_cost = 0.0
+            if prior_flux:
+                flux_cost = abs(float(prior_flux.get(region, 0.0)) - _group_scalar_mean(bucket, prior_flux))
+                flux_cost /= prior_flux_range
+
+            space_cost = abs(float(region) - _group_scalar_mean(bucket, {member: float(member) for member in members}))
+            space_cost /= float(space_range)
+
+            cost = (
+                float(weights.get("landcover", 0.0)) * landcover_cost
+                + float(weights.get("footprint", 0.0)) * footprint_cost / footprint_range
+                + float(weights.get("prior_flux", 0.0)) * flux_cost
+                + float(weights.get("space", 0.0)) * space_cost
+            )
+            if best_cost is None or cost < best_cost or (cost == best_cost and idx < best_idx):
+                best_idx = idx
+                best_cost = cost
+        if best_idx is None:
+            best_idx = min(range(len(buckets)), key=lambda idx: (len(buckets[idx]), idx))
+        buckets[best_idx].append(region)
+
+    return [sorted(bucket) for bucket in buckets if bucket]
+
+
+def build_landcover_footprint_groups(
+    native_regions: Sequence[int],
+    scores: Sequence[float],
+    fine_regions: int,
+    coarse_regions: int,
+    landcover_profiles: Mapping[int, Sequence[float]],
+    footprint_features: Mapping[int, Sequence[float]] | None = None,
+    prior_flux: Mapping[int, float] | None = None,
+    weights: Mapping[str, float] | None = None,
+) -> Dict[int, List[int]]:
+    """Select fine regions, then group remaining regions by landcover-first similarity."""
+    native, score_array = _validate_partition_inputs(native_regions, scores)
+    fine_regions = int(fine_regions)
+    coarse_regions = int(coarse_regions)
+    if fine_regions < 0:
+        raise ValueError("fine_regions must be >= 0")
+    if coarse_regions < 1:
+        raise ValueError("coarse_regions must be >= 1")
+    if fine_regions >= len(native):
+        raise ValueError("fine_regions must be smaller than the number of native regions")
+
+    landcover_features = {
+        region: _as_feature_array(landcover_profiles[region], "landcover profiles")
+        for region in native
+    }
+    footprint_arrays = None
+    if footprint_features is not None:
+        footprint_arrays = {
+            region: _as_feature_array(footprint_features[region], "footprint features")
+            for region in native
+        }
+    flux_values = None
+    if prior_flux is not None:
+        flux_values = {region: float(prior_flux[region]) for region in native}
+
+    ordered_indices = sorted(range(len(native)), key=lambda idx: (-score_array[idx], native[idx]))
+    fine_indices = set(ordered_indices[:fine_regions])
+    groups: Dict[int, List[int]] = {}
+    next_group_id = 0
+    for idx in ordered_indices[:fine_regions]:
+        groups[next_group_id] = [native[idx]]
+        next_group_id += 1
+
+    coarse_members = [
+        native[idx]
+        for idx in sorted(
+            (idx for idx in range(len(native)) if idx not in fine_indices),
+            key=lambda idx: (tuple(-landcover_features[native[idx]]), native[idx]),
+        )
+    ]
+    grouping_weights = dict(DEFAULT_GROUPING_WEIGHTS if weights is None else weights)
+    coarse_buckets = _assign_to_landcover_groups(
+        coarse_members,
+        landcover_features=landcover_features,
+        footprint_features=footprint_arrays,
+        prior_flux=flux_values,
+        coarse_regions=coarse_regions,
+        weights=grouping_weights,
+    )
+    for bucket in coarse_buckets:
+        groups[next_group_id] = bucket
+        next_group_id += 1
+    return groups
+
+
+def load_landcover_profiles_from_grid(
+    grid_path: str | Path,
+    native_regions: Sequence[int],
+    landcover_vars: Sequence[str] | None = None,
+) -> Dict[int, List[float]]:
+    """Build area-weighted landcover composition vectors for native regions."""
+    with xr.open_dataset(grid_path) as dataset:
+        if "regidx" not in dataset:
+            raise ValueError("grid file must contain regidx")
+        if landcover_vars is None:
+            landcover_vars = [name for name in DEFAULT_LANDCOVER_VARS if name in dataset]
+            if not landcover_vars:
+                raise ValueError("grid file contains no supported landcover fields")
+        landcover_vars = list(landcover_vars)
+        missing_vars = [name for name in landcover_vars if name not in dataset]
+        if missing_vars:
+            raise ValueError(f"grid file is missing landcover fields: {missing_vars}")
+
+        regidx = np.asarray(dataset["regidx"].values)
+        if "land" in dataset:
+            land_mask = np.asarray(dataset["land"].values) == 1
+        else:
+            land_mask = np.isfinite(regidx)
+        if "area" in dataset:
+            area = np.asarray(dataset["area"].values, dtype=float)
+        else:
+            area = np.ones(regidx.shape, dtype=float)
+
+        landcover_arrays = [
+            np.asarray(dataset[name].values, dtype=float)
+            for name in landcover_vars
+        ]
+
+    profiles: Dict[int, List[float]] = {}
+    for native_region in native_regions:
+        region = _validate_integral_id(native_region, "native_regions must contain integer IDs")
+        mask = (regidx == region) & land_mask & np.isfinite(area)
+        if not np.any(mask):
+            raise ValueError(f"native region {region} has no land cells in grid file")
+        weights = area[mask]
+        total_weight = float(np.sum(weights))
+        if total_weight <= 0.0:
+            raise ValueError(f"native region {region} has non-positive total area")
+        fractions = [
+            float(np.sum(values[mask] * weights) / total_weight)
+            for values in landcover_arrays
+        ]
+        fraction_sum = sum(fractions)
+        if fraction_sum > 0.0:
+            fractions = [value / fraction_sum for value in fractions]
+        profiles[region] = fractions
+    return profiles
+
+
 def build_region_map_payload(groups: Mapping[int, Sequence[int]], source_grid_file: str) -> dict:
     """Build the custom native-region-map JSON payload consumed by aggregation code."""
     normalized_groups = {}
@@ -414,19 +672,57 @@ def build_from_metric_table(args: argparse.Namespace) -> Dict[str, str]:
     config = load_config(args.config)
     native_regions, metrics = load_metric_table(args.metrics)
     scores, effective_weights = compute_region_scores(metrics, DEFAULT_WEIGHTS)
-    groups = build_adaptive_groups(
-        native_regions=native_regions,
-        scores=scores,
-        fine_regions=args.fine_regions,
-        coarse_regions=args.coarse_regions,
-    )
-
     workflow_dir = Path(str(config.get("workflow_dir", REPO_ROOT))).resolve()
     output_root = Path(str(config.get("output_dir", workflow_dir / "results"))).resolve()
     grid_dir = workflow_dir / "input_dir" / "grid"
     source_grid_file = str(
         config.get("prior_flux_grid_file", config.get("grid_file", "grid3_prior_coverage.nc"))
     )
+    grouping = str(getattr(args, "coarse_grouping", "round-robin")).strip().lower()
+    if grouping == "round-robin":
+        groups = build_adaptive_groups(
+            native_regions=native_regions,
+            scores=scores,
+            fine_regions=args.fine_regions,
+            coarse_regions=args.coarse_regions,
+        )
+    elif grouping == "landcover-footprint":
+        landcover_profiles = load_landcover_profiles_from_grid(
+            grid_dir / source_grid_file,
+            native_regions=native_regions,
+        )
+        footprint_features = None
+        if "sensitivity" in metrics:
+            footprint_features = {
+                region: [float(metrics["sensitivity"][idx])]
+                for idx, region in enumerate(native_regions)
+            }
+        footprint_metric_names = sorted(name for name in metrics if name.startswith("footprint_"))
+        if footprint_metric_names:
+            footprint_features = {
+                region: [
+                    float(metrics[metric_name][idx])
+                    for metric_name in footprint_metric_names
+                ]
+                for idx, region in enumerate(native_regions)
+            }
+        prior_flux = None
+        if "prior_flux" in metrics:
+            prior_flux = {
+                region: float(metrics["prior_flux"][idx])
+                for idx, region in enumerate(native_regions)
+            }
+        groups = build_landcover_footprint_groups(
+            native_regions=native_regions,
+            scores=scores,
+            fine_regions=args.fine_regions,
+            coarse_regions=args.coarse_regions,
+            landcover_profiles=landcover_profiles,
+            footprint_features=footprint_features,
+            prior_flux=prior_flux,
+        )
+    else:
+        raise ValueError("coarse_grouping must be 'round-robin' or 'landcover-footprint'")
     return write_region_design_outputs(
         output_root=output_root,
         grid_dir=grid_dir,
@@ -449,6 +745,11 @@ def main() -> None:
     parser.add_argument("--tag", required=True)
     parser.add_argument("--fine-regions", type=int, default=20)
     parser.add_argument("--coarse-regions", type=int, default=8)
+    parser.add_argument(
+        "--coarse-grouping",
+        choices=["round-robin", "landcover-footprint"],
+        default="round-robin",
+    )
     parser.add_argument("--mode", choices=["assimilation", "osse-eval"], default="assimilation")
     parser.add_argument("--true-flux-path")
     created = build_from_metric_table(parser.parse_args())

@@ -298,9 +298,6 @@ def build_cycle_prior(cycle_hours, prev_cycle_hours, prev_posterior, config):
     seed = config.get('ensemble_seed', 42)
     np.random.seed(seed)
 
-    # Flux scale factor for sensitivity tests (applied to prior mean only)
-    flux_scale = config.get('flux_scale', 1.0)
-
     # Scale prior uncertainty to better match true error
     # Analysis shows prior_unc underestimates true error by ~50%
     # Use a scale factor to increase ensemble spread
@@ -309,9 +306,6 @@ def build_cycle_prior(cycle_hours, prev_cycle_hours, prev_posterior, config):
     # Flatten for ensemble generation
     prior_mean_flat = prior_mean.flatten()
     prior_sd_flat = prior_sd.flatten()
-
-    # Apply flux scale to prior mean (for sensitivity tests)
-    prior_mean_flat = prior_mean_flat * flux_scale
 
     # Generate spatially correlated perturbations
     # Use correlation matrix to generate realistic ensemble spread

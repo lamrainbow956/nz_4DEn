@@ -190,7 +190,6 @@ def build_truth_state(config, cycle_hours):
 
     truth_config = ensure_regional_config(dict(config))
     truth_config["prior_flux"] = truth_config["true_flux_path"]
-    truth_config["flux_scale"] = 1.0
     return build_cycle_prior(cycle_hours, truth_config)
 
 

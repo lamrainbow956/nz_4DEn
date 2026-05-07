@@ -211,7 +211,6 @@ def analyze_result_dir(result_dir, config=None):
 
     truth_config = dict(config)
     truth_config["prior_flux"] = truth_config["true_flux_path"]
-    truth_config["flux_scale"] = 1.0
 
     cycle_summaries = []
     previous_posterior = None

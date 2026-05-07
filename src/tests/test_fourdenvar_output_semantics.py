@@ -19,7 +19,7 @@ def _make_temp_dir():
     return root
 
 
-def test_saved_prior_flux_uses_assimilation_scale_not_source_prior():
+def test_saved_prior_flux_uses_prior_file_without_runtime_flux_scale():
     root = _make_temp_dir()
     try:
         prior_path = root / "prior_input.nc"
@@ -54,15 +54,14 @@ def test_saved_prior_flux_uses_assimilation_scale_not_source_prior():
         )
 
         with xr.open_dataset(output_dir / "prior_flux.nc") as written_prior:
-            np.testing.assert_allclose(written_prior["NEE"].values, np.array([[2.0, 4.0]]))
-            np.testing.assert_allclose(written_prior["NEE_unc"].values, np.array([[0.2, 0.4]]))
-            assert written_prior.attrs["flux_scale"] == 0.5
+            np.testing.assert_allclose(written_prior["NEE"].values, np.array([[4.0, 8.0]]))
+            np.testing.assert_allclose(written_prior["NEE_unc"].values, np.array([[0.4, 0.8]]))
+            assert "flux_scale" not in written_prior.attrs
             assert written_prior.attrs["source_role"] == "assimilation_prior"
 
         with xr.open_dataset(output_dir / "true_flux.nc") as written_true:
             np.testing.assert_allclose(written_true["NEE"].values, np.array([[8.0, 16.0]]))
             np.testing.assert_allclose(written_true["NEE_unc"].values, np.array([[0.8, 1.6]]))
-            assert written_true.attrs["flux_scale"] == 1.0
             assert written_true.attrs["source_role"] == "true_flux"
     finally:
         shutil.rmtree(root)
@@ -94,7 +93,6 @@ def test_true_flux_written_unscaled():
 
         with xr.open_dataset(output_dir / "true_flux.nc") as written_true:
             np.testing.assert_allclose(written_true["NEE"].values, np.array([[2.0, 4.0]]))
-            assert written_true.attrs["flux_scale"] == 1.0
             assert written_true.attrs["source_role"] == "true_flux"
     finally:
         shutil.rmtree(root)

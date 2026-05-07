@@ -141,27 +141,16 @@ def process_prior_ensemble_from_saved(config, n_members=100, seed=42, args=None)
         prior_flux = prior['NEE'].data
         prior_unc = prior['NEE_unc'].data
 
-        # Apply flux uncertainty scaling if provided
-        flux_scale = 1.0
-        if args is not None and hasattr(args, 'flux') and args.flux is not None:
-            flux_scale = args.flux
-            print(f"...applying flux uncertainty scaling: {flux_scale}")
-
-        # Scale the uncertainty (flux mean is not scaled, only the uncertainty)
-        prior_unc_scaled = prior_unc * flux_scale
-
         # Flatten to 1D state vector for ensemble generation
         n_state = prior_flux.size
         prior_flux_flat = prior_flux.flatten()
-        prior_unc_flat = prior_unc_scaled.flatten()
+        prior_unc_flat = prior_unc.flatten()
 
         # Print diagnostics with scaling info
         print(f"...generating ensemble with {n_members} members...")
         print(f"    State vector size: {n_state}")
         print(f"    Prior flux range: [{prior_flux_flat.min():.3e}, {prior_flux_flat.max():.3e}]")
-        print(f"    Prior unc range (scaled): [{prior_unc_flat.min():.3e}, {prior_unc_flat.max():.3e}]")
-        if flux_scale != 1.0:
-            print(f"    (Original unc range: [{prior_unc.flatten().min():.3e}, {prior_unc.flatten().max():.3e}])")
+        print(f"    Prior unc range: [{prior_unc_flat.min():.3e}, {prior_unc_flat.max():.3e}]")
 
         # Generate independent ensemble
         ensemble_flat = generate_prior_ensemble(

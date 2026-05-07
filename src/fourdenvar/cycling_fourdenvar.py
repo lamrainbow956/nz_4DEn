@@ -670,7 +670,6 @@ def save_prior_flux_for_post_process(config: Dict, output_dir: str) -> None:
     prior_flux_path = config.get('prior_flux')
     true_flux_path = config.get('true_flux_path')
     output_prior_path = os.path.join(output_dir, 'prior_flux.nc')
-    flux_scale = float(config.get('flux_scale', 1.0))
     common_attrs = {
         'jacobian_file': '' if config.get('jacobian_file') is None else str(config.get('jacobian_file')),
         'use_regional_aggregation': int(bool(config.get('use_regional_aggregation', False))),
@@ -681,11 +680,7 @@ def save_prior_flux_for_post_process(config: Dict, output_dir: str) -> None:
     if prior_flux_path and os.path.exists(prior_flux_path):
         with xr.open_dataset(prior_flux_path) as source_prior_ds:
             prior_ds = source_prior_ds.load()
-        if 'NEE' in prior_ds.data_vars:
-            prior_ds['NEE'] = prior_ds['NEE'] * flux_scale
-        if 'NEE_unc' in prior_ds.data_vars:
-            prior_ds['NEE_unc'] = prior_ds['NEE_unc'] * flux_scale
-        prior_ds.attrs['flux_scale'] = flux_scale
+        prior_ds.attrs.pop('flux_scale', None)
         prior_ds.attrs['source_role'] = 'assimilation_prior'
         prior_ds.attrs.update(common_attrs)
         prior_ds.to_netcdf(output_prior_path)
@@ -696,7 +691,7 @@ def save_prior_flux_for_post_process(config: Dict, output_dir: str) -> None:
             output_true_path = os.path.join(output_dir, 'true_flux.nc')
             with xr.open_dataset(true_flux_path) as source_true_ds:
                 true_ds = source_true_ds.load()
-            true_ds.attrs['flux_scale'] = 1.0
+            true_ds.attrs.pop('flux_scale', None)
             true_ds.attrs['source_role'] = 'true_flux'
             true_ds.attrs.update(common_attrs)
             true_ds.to_netcdf(output_true_path)
@@ -1522,10 +1517,6 @@ def build_cycle_prior_native(cycle_hours: List[int], config: Dict) -> StateVecto
         timestep_hours,
     )
     flux_data = flux_full_cycle
-
-    # Apply flux scale
-    flux_scale = config.get('flux_scale', 0.5)
-    flux_data = flux_data * flux_scale
 
     time_coords = state_times
 

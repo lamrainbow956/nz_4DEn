@@ -591,7 +591,7 @@ def load_prior_flux_grid(config, grid):
     else:
         raise ValueError("Prior flux must be indexed either by (time, lat, lon) or (time, grid)")
 
-    return flux * float(config.get("flux_scale", 0.5))
+    return flux
 
 
 def _build_prior_time_lookup(prior_flux):

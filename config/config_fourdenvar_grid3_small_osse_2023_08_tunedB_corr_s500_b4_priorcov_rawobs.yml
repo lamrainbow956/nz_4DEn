@@ -3,7 +3,7 @@
 workflow_dir: E:/CARBON-NZ/
 input_dir: E:/CARBON-NZ/input_dir/
 output_dir: E:/CARBON-NZ/results/
-prior_flux: E:/CARBON-NZ/input_dir/priors/priors/land/Biome_CenW/prior_perturb.nc
+prior_flux: E:/CARBON-NZ/input_dir/priors/priors/land/Biome_CenW/prior_half_true_flux_osse_v2.nc
 true_flux_path: E:/CARBON-NZ/input_dir/priors/priors/land/Biome_CenW/prior_perturb.nc
 backward_periods: 24
 name: cara_fourdenvar_grid3_small_osse_2023_08_tunedb_corr_s500_b4_center60_priorcov_rawobs
@@ -27,7 +27,6 @@ spatial_corr_len: 50
 sub_daily_corr_len: null
 decay_func: exponential
 scale_by_eco_similarity: false
-flux_scale: 0.5
 B_scale_static: 1.2e-07
 B_scale_flow: 6.0e-08
 B_spatial_corr: true

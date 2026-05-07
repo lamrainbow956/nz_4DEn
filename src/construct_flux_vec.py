@@ -148,19 +148,6 @@ def construct_flux_vec(year, month, config, args = None):
         else:
             prior_flux = process_flux(config, grid, config['biopriorType'])
 
-        # Apply flux scaling factor to prior flux itself (for sensitivity testing)
-        # Priority: config flux_scale > command-line args.flux > default 1.0
-        # Config file takes priority since it's more specific to the test case
-        flux_scale = 1.0
-        if args is not None and hasattr(args, 'flux') and args.flux is not None:
-            flux_scale = args.flux  # Default from command-line
-        if config.get('flux_scale') is not None:
-            flux_scale = config['flux_scale']  # Config overrides command-line default
-            print(f'...using flux_scale from config: {flux_scale}')
-        elif args is not None and hasattr(args, 'flux') and args.flux is not None:
-            print(f'...applying flux scaling factor from command-line: {flux_scale}')
-        prior_flux['NEE'].data = prior_flux['NEE'].data * flux_scale
-
         # Load true flux for OSSE uncertainty assignment (if needed)
         true_flux = None
         if config['biosynthType'] != 'None':
@@ -172,18 +159,18 @@ def construct_flux_vec(year, month, config, args = None):
 
         # For OSSE with different prior/true, assign uncertainty as flux fraction
         if (config['biopriorType'] == 'SiB4') and (config['biosynthType'] == 'Biome_CenW'):
-            prior_flux['NEE_unc'] = np.abs(true_flux['NEE']) * 0.5 * flux_scale
-            print(f'...constructing flux uncertainty... 50% of true flux * {flux_scale}')
+            prior_flux['NEE_unc'] = np.abs(true_flux['NEE']) * 0.5
+            print('...constructing flux uncertainty... 50% of true flux')
 
         # For OSSE with same prior/true (algorithm testing), use fraction of true flux
         elif config['biopriorType'] == config['biosynthType']:
-            prior_flux['NEE_unc'] = np.abs(true_flux['NEE']) * 0.5 * flux_scale
-            print(f'...constructing flux uncertainty... 50% of true flux * {flux_scale}')
+            prior_flux['NEE_unc'] = np.abs(true_flux['NEE']) * 0.5
+            print('...constructing flux uncertainty... 50% of true flux')
 
         # For real data inversion, assign fixed uncertainty of 25 umol CO2 m-2 s-1
         else:
-            prior_flux['NEE_unc'] = (prior_flux['NEE'] * 0) + (25 * 1e-6) * flux_scale
-            print(f'...constructing flux uncertainty... 25 umol CO2 m-2 s-1 * {flux_scale}')
+            prior_flux['NEE_unc'] = (prior_flux['NEE'] * 0) + (25 * 1e-6)
+            print('...constructing flux uncertainty... 25 umol CO2 m-2 s-1')
 
         # Assign minimum uncertainty of 1 μg CO2 m-2 s-1
         prior_flux['NEE_unc'].data = np.maximum(prior_flux['NEE_unc'].data, 1e-6)
